@@ -20,8 +20,8 @@
  * ver. 3.5.0  2025-04-08 kkossev  - urgent fix for java.lang.CloneNotSupportedException
  * ver. 3.5.2  2025-05-25 kkossev  - HE platfrom version 2.4.1.x decimal preferences patch/workaround.
  * ver. 3.6.0  2025-11-01 kkossev  - autoPollThermostat() fixes; added reporting configuration; added refreshAll() command (inccluding valveOpeningDegree and valveClosingDegree)
- * ver. 3.6.1  2025-12-06 kkossev  - (dev. branch) added [physical] or [digital] type to heatingSetpoint events; added ignoreDuplicatedZigbeeMessages setting
- * ver. 3.6.2  2026-10-20 kkossev  - (dev. branch) added SONOFF TRV-ZBT core thermostat support and display rotation.
+ * ver. 3.6.1  2025-12-06 kkossev  - added [physical] or [digital] type to heatingSetpoint events; added ignoreDuplicatedZigbeeMessages setting
+ * ver. 3.6.2  2026-10-20 kkossev  - added SONOFF TRV-ZBT core thermostat support and display rotation.
  *
  *                                   TODO: 
  */
