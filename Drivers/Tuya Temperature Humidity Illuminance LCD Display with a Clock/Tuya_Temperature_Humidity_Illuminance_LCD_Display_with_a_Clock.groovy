@@ -80,7 +80,7 @@
  * ver. 2.1.2  2026-04-22 kkossev - added COOLO CS-201Z _TZE200_npj9bug3 _TZE200_wrmhp6b3 into new 'TS0601_Soil_Coolo' group; added soilMoisture attribute
  * ver. 2.2.0  2026-08-05 kkossev - added Temperature/Humidity Decimal Places preferences; new devices: _TZE204_rbbx5mfq, Excellux ZS-300TF soil tester (_TZE284_hdml1aav), SNZB-02 clone (_TZ3000_utwgoauk); bug fixes (details in CHANGELOG.md)
  * ver. 2.2.1  2026-08-29 kkossev - DS18B20 relay and probe child devices keep their custom names and automations after a power cycle, rejoin or Initialize @pauljneil2 ; bug fixes (details in CHANGELOG.md)
- * ver. 2.2.2  2026-10-06 kkossev - (dev. branch) added TS0601 _TZE284_qf5mzewi temperature/humidity sensor support (not yet hub-tested)
+ * ver. 2.2.2  2026-10-06 kkossev - added TS0601 _TZE284_qf5mzewi temperature/humidity sensor support (not yet hub-tested)
  *
 */
 

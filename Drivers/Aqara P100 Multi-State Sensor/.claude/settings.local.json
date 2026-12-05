@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(grep -nE 'case \"0[0-9A-F]{3}\":|Integer value = safeHexToInt|String valueHex = description|timeRunning|location.timeZone|descMap.data\\\\[11\\\\]|for \\\\\\(int i in 1\\\\.\\\\.|val >= 5|range: \"1\\\\.\\\\.300\"|orientationMap\\\\[value\\\\]|powerSourceEvent|valueHex\\\\[\\\\\\(i\\\\+4\\\\\\)\\\\.\\\\.\\\\\\(i\\\\+14\\\\\\)\\\\]|unschedule\\\\\\(\\\\\\)|updateDataValue\\\\\\(\"inClusters\"|log\\\\.info \"\\\\$\\\\{device.displayName\\\\} Received simple|log\\\\.info \"\\\\$\\\\{device.displayName\\\\} Input Cluster|log\\\\.info \"\\\\$\\\\{device.displayName\\\\} Output Cluster' Aqara_P100_Multi_State_Sensor.groovy)"
+    ]
+  }
+}
