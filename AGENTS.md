@@ -60,6 +60,10 @@ When sources disagree:
    release procedure and package-catalog rules. Those two are the authoritative, user-facing docs —
    this file deliberately does not restate them.
 
+**Before starting a new session:** check the current GitHub branch with `git branch --show-current`
+and record it in your working context. Never create or switch to a new branch without asking the
+user first.
+
 **Before editing anything:** check whether the folder you are working in has its own `AGENTS.md`
 and read it, along with the complete target `.groovy` file. Never analyse from a partial read —
 most bugs in this codebase are context-dependent (a `case` label 900 lines away, a helper whose
@@ -113,14 +117,16 @@ those folders operates on the nested repo, not on `kkossev/Hubitat`. Check `git 
    history or changelog lines, after an individual fix.** The user names the release point
    explicitly. The one thing that *is* bumped whenever it changes is the mmWave driver's JSON
    profile database `version`/`timestamp` — it versions the data, not the driver.
-5. **Never upload or publish to the hub.** The user pushes the driver from the Hubitat VS Code
+5. **Never create or switch to a new Git branch without asking the user first.** Preserve the
+  current branch unless the user explicitly approves the branch operation.
+6. **Never upload or publish to the hub.** The user pushes the driver from the Hubitat VS Code
    extension and reports the result. Your job ends at the file edit — then wait. Mark a `BUGS.md` /
    `TODO.md` item `[x]` only after the user confirms the hub test.
-6. **`ASK USER` and `VERIFY ON DEVICE` items are blocked** until the user answers. When code
+7. **`ASK USER` and `VERIFY ON DEVICE` items are blocked** until the user answers. When code
    contradicts its own comments or changelog, that is an ASK USER, not a unilateral fix.
-7. **Keep changes minimal and local.** No mass-reformatting, no opportunistic refactors, no
+8. **Keep changes minimal and local.** No mass-reformatting, no opportunistic refactors, no
    re-enabling of deliberately disabled code, no unrelated fixes folded into a device-support change.
-8. **Analysis tasks produce documents, not edits.**
+9. **Analysis tasks produce documents, not edits.**
 
 ---
 
@@ -209,9 +215,20 @@ lines near the top of the file.
 - Behaviour is data-driven: a `deviceProfilesV3` map (V3) or a JSON profile database (V4) supplies
   fingerprints, datapoints, preferences and commands; device-specific glue lives in `custom*()`
   hooks called by `commonLib`.
-- **There is no build script.** Regeneration is manual: copy the source, paste each library verbatim
-  between its markers, preserving the marker lines. Always state whether the bundle was regenerated
-  or is pending.
+- **The Hubitat hub generates the bundle. Never assemble it manually.** Regeneration may be done
+  **only upon the maintainer's explicit request in the current session**. Never regenerate a bundle
+  automatically after a code change or as a finishing step. If regeneration has not been explicitly
+  requested, report it as pending and ask before proceeding.
+- Before generation, verify that the source driver and every included library on the selected hub
+  match the intended local sources by reading them back. The hub expands **its own library copies**;
+  stale hub libraries will be embedded in the result. Uploading sources to the hub also requires
+  explicit maintainer authorization.
+- Request **`GET /driver/downloadFull/<driverId>`** from that hub. Hubitat returns the expanded source
+  with the `#include` directives removed and the include delimiters and per-line library markers
+  added. Save this response as `<Driver>_lib_included.groovy` with **CRLF** line endings (the endpoint
+  returns LF; the repository uses `core.autocrlf=true`). Do not construct or patch library bodies
+  locally. Verify the downloaded driver and library contents against the intended sources, and
+  always state whether the bundle was generated or remains pending.
 - Verify sync before and after any change by comparing `version()` in both files.
 
 ### Legacy monolithic
@@ -285,6 +302,12 @@ version string does.
    `* ver. x.y.z  YYYY-MM-DD kkossev  - description`
    Third-party contributions credit the contributor in the author column; dev-branch entries are
    tagged `(dev. branch)`.
+   **Keep it short — one line, users are the audience.** Name only what a user would notice: new
+   devices/model groups, new preferences/attributes/commands, and visible behavior fixes, plus a
+   bare `bug fixes` for the rest. No root-cause explanations, no method or variable names, no
+   forum/issue links, no continuation lines. All of that detail belongs in `CHANGELOG.md` only —
+   point there instead (`... (details in CHANGELOG.md)`). Shorten an over-long existing line when
+   you touch it.
 3. Follow **[PUBLISHING.md](PUBLISHING.md)** for README, `packageManifest.json` and the catalog.
 
 `packageManifest.json` versions lag the driver routinely across this repo — that is normal between
@@ -541,8 +564,8 @@ Rules that apply to every document here:
 - **Never publish absolute local paths, private (RFC1918) hub addresses, device ids, or personal
   data** — including inside screenshots. This applies to anything that could become public.
 - **Repository documents use bare Jira keys only** (for example, `HUB-6`). Never include an
-  Atlassian site URL or hostname in repository files; the hostname may disclose a private company
-  or organization name even when the Jira issue itself is access-controlled.
+  issue-tracker site URL or hostname in repository files, commit messages, or any other content
+  that could become public.
 
 ### `BUGS.md` — reviewed bug work-list
 

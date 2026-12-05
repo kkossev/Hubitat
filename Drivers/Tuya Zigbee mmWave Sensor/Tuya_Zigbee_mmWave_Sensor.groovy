@@ -30,7 +30,7 @@
  * ver. 4.2.2  2026-06-27 kkossev  - added HOBEIAN ZG-204ZK 24 GHz Human Presence Detector (TS0601 _TZE200_ka8l86iu)
  * ver. 4.2.3  2026-06-28 kkossev  - added ignoreSSLIssues=true for HTTPS profile JSON downloads;
  * ver. 4.2.4  2026-07-09 kkossev  - mutiple bug fixes
- * ver. 4.2.5  2026-08-24 kkossev  - (dev.branch) added support for SONOFF SNZB-06P24 Presence Sensor
+ * ver. 4.2.5  2026-08-30 kkossev  - (dev.branch) added support for SONOFF SNZB-06P24 Presence Sensor
  *
  *                                   TODO: new info page on WiKi
  *                                   TODO: Show both the profile key and the profile name in the Preferences page!
@@ -41,7 +41,7 @@
 */
 
 static String version() { "4.2.5" }
-static String timeStamp() {"2026/08/24 11:44 PM"}
+static String timeStamp() {"2026/08/30 07:38 AM"}
 
 @Field static final Boolean _DEBUG = false           // debug commands
 @Field static final Boolean _TRACE_ALL = false      // trace all messages, including the spammy ones
@@ -508,13 +508,24 @@ private String sonoffZonesHelp() {
     return help.join(' ')
 }
 
+List<String> customSetZoneEnable(final int bitmap) {
+    return sonoffWriteZoneEnable(bitmap)
+}
+
 private List<String> sonoffWriteZoneEnable(final int bitmap) {
     int bm = bitmap & 0xFF
+    int wireValue = bm << 8
     logInfo "setting the enabled detection zones to ${sonoffZonesToString(bm)} (bitmap 0x${zigbee.convertToHexString(bm, 2)})"
     device.updateSetting('zoneEnable', [value: bm.toString(), type: 'number'])
-    // 0x19 = BITMAP16, as used by both Zigbee2MQTT and the ZHA quirk
-    return zigbee.writeAttribute(SONOFF_FC11_CLUSTER, 0x2016, 0x19, bm, ['mfgCode': SONOFF_MFG_CODE], delay = 200) +
-           zigbee.readAttribute(SONOFF_FC11_CLUSTER, 0x2016, ['mfgCode': SONOFF_MFG_CODE], delay = 500)
+    // SNZB-06P24 consumes this BITMAP16 write in big-endian byte order. Hubitat serializes ZCL 0x19
+    // little-endian, so pre-swap the logical low-byte bitmap to put 00 XX on the wire.
+    return zigbee.writeAttribute(
+        SONOFF_FC11_CLUSTER, 0x2016, 0x19, wireValue,
+        ['mfgCode': SONOFF_MFG_CODE], delay = 200
+    ) + zigbee.readAttribute(
+        SONOFF_FC11_CLUSTER, 0x2016,
+        ['mfgCode': SONOFF_MFG_CODE], delay = 500
+    )
 }
 
 // sendCommand('setZone', '<zone 1..7> <on|off>')  e.g.  setZone('3 off')

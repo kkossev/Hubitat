@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:community.hubitat.com)",
+      "Bash(python3 -c \"import json; json.load\\(open\\('deviceProfilesV4_mmWave.json', encoding='utf-8'\\)\\); print\\('OK'\\)\")",
+      "Read(//c/work/Hubitat/**)",
+      "Bash(ls -la .claude/skills/)",
+      "Bash(ls -la \"Drivers/Tuya Zigbee mmWave Sensor/.claude/skills/\")",
+      "Bash(ls -la \"Libraries/.claude/skills/\")",
+      "Bash(find . -iname \"*.claude*\" -maxdepth 3)",
+      "Bash(groovy --version)",
+      "Bash(java -version)",
+      "PowerShell(winget search Temurin 2>&1)",
+      "WebSearch"
+    ]
+  }
+}

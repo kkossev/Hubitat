@@ -1,14 +1,18 @@
 # Consolidated TODO — Tuya Temperature Humidity Illuminance LCD Display with a Clock
 
 Analysis date: 2026-07-11 (forum backlog, posts through 693); bug backlog merged 2026-08-04;
-incremental forum audit through post 712 on 2026-08-15; supplemental topic 156210 audited through
+incremental forum audit through post 713 on 2026-09-04; supplemental topic 156210 audited through
 post 7 on 2026-08-29
-Forum cutoff: post 712, 2026-08-15
+Forum cutoff: post 713, 2026-09-04
 Topic: https://community.hubitat.com/t/-/88093  
-Coverage: complete Discourse stream through post 712 — 696 visible posts; highest visible post
-number 712 at audit time
+Coverage: complete Discourse stream through post 713 — 697 visible posts; highest visible post
+number 713 at audit time
 Supplemental topic: https://community.hubitat.com/t/-/156210 — complete stream through post 7;
 7 visible posts, highest post number 7 at audit time
+
+Focused support planning on 2026-10-05: item 13 reviewed against posts 713-718 and 720,
+the photo in post 714, and exact-identity upstream source. This is not a new full-topic audit;
+the complete-audit cutoff above is unchanged. Post 719 concerns another reporter's devices.
 
 This is the single consolidated backlog for this driver. It combines the forum-derived
 device-support/feature backlog with the reviewed bug list. **`BUGS.md` was merged into this file
@@ -184,7 +188,7 @@ Known data:
 - Model: `TS0601`
 - Manufacturer: `_TZE284_hodyryli`
 - Model group: `TS0601_ZTH03PRO`
-- Probe child device: `<parent-dni>-probe`
+- Probe child device: `<device.id>-probe` since 2.2.1 (older children keep `<parent-dni>-probe`)
 - Current `componentRefresh()` handles only the `DS18B20` group.
 
 Implementation direction:
@@ -365,12 +369,250 @@ Implementation direction:
 
 Verification:
 
-- With Advanced options disabled, both controls appear for every model group that currently allows
-  them, and neither appears for a model group that its existing `limit` excludes.
+- With Advanced options disabled, each control appears for every model group allowed by that
+  control's existing `limit`, and does not appear when that `limit` excludes the group.
 - Saving equivalent values sends the same temperature-reporting configuration as before the UI
   relocation, and existing saved values survive the change.
 - Verify the reporting response on a supported sleepy Zigbee device. SNZB-02LD-specific behavior
   remains **VERIFY ON DEVICE** until its exact fingerprint and reporting response are confirmed.
+
+### 12. `[?]` `OPEN` — DS18B20 / probe child devices lose their identity — fix applied, pending hub confirmation — HUB-137
+
+**User-visible problem:** `@pauljneil2` reports that after power-cycling an MHCOZY four-relay board
+(`TS000F` `_TZ3218_ya5d6wth`, model group `DS18B20`) the custom labels on his relay children were
+sometimes replaced by default ones and his automations stopped working. Intermittent: in a second
+reproduction on 2026-08-22 the labels survived and only the two children he had manually deleted
+came back.
+
+Evidence:
+
+- Forum topic: https://community.hubitat.com/t/how-to-use-mhcozy-4-relay-w-temp/163128
+- Logs through `2026-08-22 02:53:34` confirm recreation of the manually deleted Relay 2 and Relay 3
+  only — that part is expected self-repair, not the defect.
+- The parent and child DNIs before and after the power cycle were **not** captured, so the
+  short-address change itself is not proven by the supplied log.
+
+Maintainer decision: all four relay children are part of the device contract for
+`_TZ3218_ya5d6wth` and are created automatically. Manually deleting one is unsupported and it will
+be recreated. No relay-selection preference is added.
+
+Fix applied in 2.2.1 (see `CHANGELOG.md`): child DNIs are now built from the immutable
+`device.id`; existing children keep their old DNI and are resolved by suffix instead; Initialize,
+a transient `UNKNOWN` model group, and the legacy-child migration no longer delete children.
+
+Remaining verification — **VERIFY ON DEVICE**:
+
+- Upgrade an existing four-relay installation: no child is deleted or recreated, numeric child ids,
+  custom labels, rooms and **In Use By** are unchanged, no duplicates appear.
+- Power cycle the board, ideally forcing a rejoin that changes the parent short DNI: labels survive
+  and On/Off/Refresh from each child still address the right relay endpoint.
+- Press **Initialize** and confirm the children survive.
+- Regression: single-relay `_TZ3218_7fiyo3kv` keeps exactly one working child, and the
+  `TS0601_ZTH03PRO` probe child survives the same operations.
+- Paul's confirmation on the physical DC four-relay board is still outstanding.
+### 13. [ ] `Implemented unverified` — Add TS0601 `_TZE284_qf5mzewi` temperature/humidity sensor support — HUB-145
+
+**Requested outcome:** recognize SunnyDutch's sensor and obtain automatic temperature/humidity
+readings while preserving existing device behavior.
+
+> Plan reviewed 2026-10-05 against the complete monolithic driver, version 2.2.1,
+> timestamp `2026/08/29 7:28 PM`. **Ready to implement from the exact upstream implementation;
+> no additional questions or logs from the forum reporter are prerequisites.**
+> This is one focused device-support change, followed by hardware verification.
+> Implemented 2026-10-06 in the monolithic driver, version 2.2.2, timestamp `2026/10/06 6:24 AM`.
+> All four changes below are applied; physical Hubitat verification remains outstanding.
+> The user uploads and tests; no agent hub upload.
+> No version, timestamp, header-history or manifest changes until an explicit release.
+> There is no generated bundle or shared-library dependency.
+
+**Evidence and device identity**
+
+- **Reported**, SunnyDutch: model `TS0601`, manufacturer `_TZE284_qf5mzewi`, driver 2.2.1,
+  `Model Group: UNKNOWN`, incoming traffic but no readings:
+  [post 713](https://community.hubitat.com/t/-/88093/713).
+- **Reported**, the same user: online health status and adjusted clock, still no Hubitat data:
+  [post 714](https://community.hubitat.com/t/-/88093/714). The inspected photo shows temperature,
+  humidity and a clock, but does not establish brand, firmware or a cluster signature.
+- **Reported**, the same user: Model Group reverts after pressing an unnamed command's Run button:
+  [post 716](https://community.hubitat.com/t/-/88093/716),
+  [post 718](https://community.hubitat.com/t/-/88093/718).
+  [Post 720](https://community.hubitat.com/t/-/88093/720) requests follow-up.
+- **Reported working on matching hardware**, upstream contributor **latez**:
+  [merged PR 13010](https://github.com/Koenkk/zigbee-herdsman-converters/pull/13010)
+  identifies exactly `TS0601 / _TZE284_qf5mzewi` and reports temperature, humidity, battery and
+  temperature-unit decoding working in Zigbee2MQTT 2.9.2. This is a different owner's device.
+- **Reported fingerprint from matching hardware**, **kopaszsop**:
+  [issue 31209](https://github.com/Koenkk/zigbee2mqtt/issues/31209) supplies endpoint `01`,
+  profile `0104`, input clusters `0004,0005,EF00,0000,ED00`, output clusters `0019,000A`
+  for that exact model/manufacturer pair. Use this as the reference fingerprint, not as a
+  fingerprint captured from SunnyDutch's unit. Do not transfer that owner's firmware version.
+- SunnyDutch's raw reports and firmware remain **Unknown**, but matching upstream implementation
+  and independent hardware reports are sufficient to design this support patch. Its result on
+  SunnyDutch's physical unit remains **VERIFY ON DEVICE**, after implementation.
+
+**Implementation authority**
+
+Use the maintained Zigbee2MQTT
+[ZTH05Z definition](https://github.com/Koenkk/zigbee-herdsman-converters/blob/5750b44559405203b202e0f5539dc0d6f46f1c8d/src/devices/tuya.ts)
+and [Tuya protocol helpers](https://github.com/Koenkk/zigbee-herdsman-converters/blob/5750b44559405203b202e0f5539dc0d6f46f1c8d/src/lib/tuya.ts),
+pinned at `5750b44559405203b202e0f5539dc0d6f46f1c8d`. They explicitly include the target identifier.
+Upstream labels it ONENUO TH05Z; that does not establish SunnyDutch's retail brand.
+
+PR 13010 corrected the earlier long manufacturer string and its behavior gates; therefore the
+old plan's manufacturer-comment ambiguity is not a reason to block core support. The current
+definition contains both strings. Scope this patch to the requested `_TZE284_qf5mzewi` only.
+Calibration and DP 18 availability were not independently hardware-verified by that PR author;
+they are outside the requested core-reading change.
+
+The inspected [ZHA Tuya sensor module](https://github.com/zigpy/zha-device-handlers/blob/d6fcec59eff9f63f154723500be9378be926d927/zhaquirks/tuya/tuya_sensor.py)
+does not list this exact manufacturer. Zigbee2MQTT provides the required exact match.
+
+**Diagnosis**
+
+Missing recognition explains `UNKNOWN`. It does not fully explain missing readings: this
+driver's generic handling already decodes DPs 1, 2 and 4. Any received packet marks the device
+online, so health and clock traffic do not prove measurement traffic arrived. The concrete gaps
+relative to upstream are the configure-time data query and MCU gateway-status response, together
+with model-specific DP isolation. Their causal contribution to SunnyDutch's symptom is an
+**inference**, not a captured failure trace.
+
+**Implemented changes — core support and requested preferences**
+
+1. **Recognition and isolated model group.**
+   In `metadata`, add the reference fingerprint above with the exact model/manufacturer and
+   a temperature/humidity LCD sensor join name; append `// not tested!`.
+   Use the local `_TZE284_aao3yzhs` fingerprint as the structural donor because its endpoint,
+   profile and cluster lists match the independently reported signature. Copy no soil behavior.
+   Add `_TZE284_qf5mzewi` to `Models` as proposed group `TS0601_ZTH05Z`, and expose that group
+   in `modelGroupPreference`. Per the maintainer's 2026-10-06 correction, use the existing
+   `getModelGroup()` pattern for protocol commands, including a manually selected group;
+   do not add a manufacturer-specific helper. Keep writes in this model group; do not extend the existing `TS0601_Tuya_2` write paths.
+
+2. **Reuse core decoding and prevent conflicting generic DP handling.**
+   In `processTuyaDP()`, reuse the existing cases for DPs 1, 2 and 4. Add group-specific
+   debug logging where different handling is needed: DPs 3, 10/11, 14/15 and 23/24.
+   Reuse shared logs for DPs 9, 12/13 and 19/20; share the AVATTO minutes branch for 17/18.
+   Use upstream names, decoded enum meanings and applicable scaling, retaining the raw value.
+   Append the new group before the fallback in existing `if / else if / else` chains, with
+   the shared case-ending `break`. Do not wrap equivalent existing handlers in model-specific branches.
+   Per the maintainer's correction, unrelated cases and the default branch retain their existing
+   behavior; there is no blanket exclusion or pre-switch allowlist. DP 3 logs battery_state
+   without emitting illuminance or replacing the DP 4 battery percentage.
+
+   | DP | Upstream meaning | Planned Hubitat behavior |
+   |---|---|---|
+   | 1 | Temperature, value / 10 | Existing temperature branch and `temperatureEvent()` |
+   | 2 | Humidity, raw percent | Existing branch and `humidityEvent()` |
+   | 4 | Battery, raw percent | Existing `getBatteryPercentageResult(value * 2)` |
+   | 3 | Battery-state enum | Debug-log low/medium/high; percentage comes from DP 4 |
+   | 9 | Temperature unit | Existing shared temperature-scale log |
+   | 10/11, 14/15, 23/24 | Temperature limits, alarms and calibration | Group-specific logging where existing semantics differ |
+   | 12/13 | Humidity alarm limits | Existing shared logging, unscaled |
+   | 17/18 | Reporting intervals | Shared minutes-based logging with AVATTO; no Haozee scaling |
+   | 19/20 | Sensitivity | Existing scaling and comparison with the implemented preferences |
+   | Other | Not in the upstream map | Existing driver case/default handling; no new group-specific exclusions |
+
+   Preserve the existing temperature conversion, offsets, decimal preferences and event
+   throttling. Configuration/status reports must not be compared against irrelevant defaults.
+   The upstream settings map is DP 9 unit; 10/11 temperature limits;
+   12/13 humidity limits; 14/15 alarms (0 lower, 1 upper, 2 canceled); 17 temperature interval
+   in minutes; 19 temperature sensitivity /10; 20 humidity sensitivity; 23/24 calibration.
+   Preserve distinct alarm-enum handling and bypass the incompatible Haozee interval scaling.
+   The maintainer subsequently requested writable DPs 9, 19/20 and 17 (below); no extra capabilities.
+
+3. **Query measurements during configuration.**
+   Append one EF00 command `0x03` with empty payload in `initializeDevice()`,
+   gated by `getModelGroup() == 'TS0601_ZTH05Z'`. Keep `configure()` as the common collector
+   and sender of `tuyaBlackMagic()` and `initializeDevice()` commands.
+   Reuse the command construction already used for this driver's TS0601 Refresh/announce query.
+   This matches upstream `queryOnConfigure: true`; implement it as part of support, not as a
+   conditional experiment after another round of reporter logs.
+   Retain existing query-on-announce, command `0x11`, and Refresh behavior. No periodic polling.
+
+4. **Answer the MCU gateway-status request.**
+   In `processTuyaCluster()`, handle EF00 command `0x25` for model group `TS0601_ZTH05Z` and send the
+   cluster-specific `0x25` reply with payload **`010001`** through the existing Zigbee helpers.
+   Upstream sends `{payloadSize: 1, payload: 1}`: the first field is a little-endian UINT16
+   (`01 00`), followed by UINT8 connected status (`01`). This is not a datapoint write;
+   do not use `sendTuyaCommand()` or add its packet-ID/DP/type/length envelope.
+   The encoding is established by the pinned
+   [command schema](https://github.com/Koenkk/zigbee-herdsman/blob/03495312e131c705a7cabc07fd3c403f2ddf7e42/src/zspec/zcl/definition/cluster.ts),
+   [ZCL serializer](https://github.com/Koenkk/zigbee-herdsman/blob/03495312e131c705a7cabc07fd3c403f2ddf7e42/src/zspec/zcl/buffaloZcl.ts)
+   and [UINT16 writer](https://github.com/Koenkk/zigbee-herdsman/blob/03495312e131c705a7cabc07fd3c403f2ddf7e42/src/buffalo/buffalo.ts).
+   There is no need to ask the reporter to establish byte order.
+
+5. **Requested preferences (2026-10-06).**
+   Reuse `temperatureUnit`, `temperatureSensitivity`, `humiditySensitivity` and
+   `maxReportingTimeTemp`, exposed through the existing advanced preferences for this group.
+   Declare the three differing ranges/defaults as `configParams` entries with mutually exclusive
+   model-group `limit` lists and the existing setting names; keep the rendering loop unchanged.
+   Match the pinned ZTH05Z converter for the exact `_TZE284_qf5mzewi` identifier:
+   DP 9 enum 0/1 = Celsius/Fahrenheit; DP 19 value = sensitivity ×10 (0.6–2 °C,
+   0.1 °C steps); DP 20 value = humidity sensitivity (6–20% RH); DP 17 value =
+   temperature interval in minutes (1–120). Keep the existing interval preference in seconds
+   (60–7200), rounded to whole minutes for the transmitted value; leave saved preferences unchanged.
+   Use initial sensitivity defaults 0.6 °C and 6% RH for this group only.
+   Extend the existing sensitivity write branches in `updated()`; add adjacent branches only
+   for LCD unit selection and the unscaled minute interval. Use the common sender, as for
+   other Tuya groups. No custom queue or model-specific sending block in `parse()`.
+   Reported values remain visible in named debug logs. No ZCL state-machine extension or polling.
+
+**Boundaries and migration**
+
+- Retain the existing EF00 `0x24` Unix-epoch UTC/local time response. The current maintained
+  upstream uses the 1970 epoch. Do not import the older
+  [external converter's](https://github.com/kopaszsop/ts0601_tze284_zigbee2mqtt/blob/baee9bac272860aa08375e4014a8f9c8373d4891/js/tze284_z2m_optimized.js)
+  60-second polling or fixed clock-offset workaround into this patch.
+- The new group avoids incompatible automatic defaults: current upstream sensitivity limits for
+  this identifier are 0.6–2 °C and 6–20% RH; `TS0601_Tuya_2` defaults include 0.5 °C and 5%.
+  Upstream does not expose a separate DP 18 humidity interval for this identifier.
+  Alarm limits and device calibration remain outside the requested preference additions.
+- Preserve Initialize's documented reset. It clears preferences and restores Auto detect;
+  with the new mapping, Auto detect now resolves this sensor correctly. Thus support does not
+  depend on retaining a forced group. The unnamed Run action is not sufficient evidence for a
+  separate reset defect, and no reset investigation or reporter question is part of this patch.
+- Existing paired devices can use Auto detect after installing the change. Verify with the
+  device awake; if re-pairing is needed, retain the existing Hubitat device. Do not require
+  deletion/recreation or tell the owner to press Configure while the battery device sleeps.
+- Limit edits to the monolithic source and this canonical item. Keep other manufacturers,
+  public names, version metadata and release files unchanged.
+
+**Validation after implementation — VERIFY ON DEVICE**
+
+- **Local checks passed (2026-10-06):** full source parsed with Hubitat stubs on Groovy 4.0.32;
+  core readings, 14 non-core DP handlers, model-group query/status gating (automatic and forced), `010001`
+  reply, immediate preference writes, time sync, Fahrenheit/offset conversion and
+  delayed temperature events checked. Preference visibility, exact payloads, valid endpoints/minute conversion,
+  immediate Save Preferences delivery, unchanged saved preferences and no activity-triggered resend passed.
+  667 DP comparisons across 23 existing model groups
+  matched the pre-patch source. These checks do not establish Hubitat's Groovy 2.4.21 sandbox compatibility
+  or physical-device behavior. `git diff --check` passed; pre-existing header/version changes
+  and unrelated TODO items were preserved. Fingerprint donor: `_TZE284_aao3yzhs` as planned.
+- **Source SHA-256 for the hardware test:**
+  `1130D91A00D48C4A12F1DEA574F85B89087BD0538216D1431C3A500985753252`.
+- Local review: fingerprint and all three recognition locations agree; the named DP logging affects only
+  the new group; the query/status reply and requested writes use the same model group; no new polling schedules, shared-library changes or reflection are introduced.
+- Maintainer compiles on Hubitat and identifies the actual tested source (retain a source copy/
+  hash because the version/timestamp is intentionally unchanged). Auto detect resolves
+  `TS0601_ZTH05Z`; test automatic driver selection on a pairing separately.
+- Sample core decoding: DP 1 value 268 -> 26.8 °C, DP 2 value 58 -> 58%, DP 4 value 100 -> 100%
+  at zero offsets. DP 3 produces no illuminance and does not replace battery percentage.
+  Check actual LCD changes, offsets, C/F conversion and delayed events on the physical device.
+- Configuration/rejoin sends the expected query; an incoming command 25 receives command 25
+  payload `010001`. Verify no exception, duplicate response or sustained request loop.
+  A device that does not send command 25 need not be made to send it for core support to pass.
+- Preference checks: enable Advanced Options and debug logging; choose Fahrenheit, temperature
+  sensitivity 1.2 °C, humidity sensitivity 12%, and temperature interval 300 seconds. Save
+  Preferences while the device is awake; expect all four writes immediately. Verify the LCD shows
+  Fahrenheit and reports DP 9 = 1, DP 19 = 12, DP 20 = 12, DP 17 = 5. Test Celsius again.
+  Verify periodic temperature reporting near five minutes and sensitivity-triggered reports,
+  allowing for sensor sampling and the driver's minimum-reporting-time filter. Test limits
+  0.6/2 °C, 6/20% RH, and 60/7200 seconds; 90 seconds should send 2 minutes while the saved preference remains 90 seconds.
+  Delivery and firmware acceptance are **VERIFY ON DEVICE**, not established by local tests.
+- Readings continue automatically through ordinary wake cycles and at least 24 hours without
+  manual polling; clock synchronization continues. Extend observation for a longer cadence.
+- Existing model groups retain their behavior. Mark support **Implemented unverified** after
+  coding, and leave this item unchecked until a physical Hubitat test is confirmed.
 
 ## Already resolved, declined, or outside this backlog
 

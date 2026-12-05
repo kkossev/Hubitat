@@ -33,6 +33,7 @@ Drivers/Tuya Zigbee Switch/scratchPad.txt
 Drivers/Zigbee TRV/scratchPad.txt
 *.log
 Drivers/Zigbee Smoke Detector/scratchPad.txt
+Drivers/Zigbee Smoke Detector/.hubitat/metadata.json
 Drivers/ZigBee Window Shade/scratchPad.txt
 Drivers/Tuya Temperature Humidity Illuminance LCD Display with a Clock/scratchPad.txt
 Drivers/Tuya NEO Coolcam Zigbee Water Leak Sensor/scratchPad.txt
@@ -59,7 +60,6 @@ Drivers/Tuya Zigbee mmWave Sensor/customDeviceProfiles/new 7.txt
 Drivers/Tuya Zigbee mmWave Sensor/customDeviceProfiles/TS0044 SPAM.txt
 Drivers/Tuya Zigbee mmWave Sensor/Tuya_Zigbee_mmWave_Sensor_IMPROVEMENT_PLAN.md
 Drivers/Tuya Zigbee mmWave Sensor/Tuya_Zigbee_mmWave_Sensor_ORIENTATION.md
-Drivers/Tuya Zigbee mmWave Sensor/AGENTS.md
 Drivers/Ikea Matter/BUGS.md
 Drivers/Ikea Matter/AGENTS.md
 Drivers/Aqara P1 Motion Sensor/BUGS.md
@@ -122,3 +122,5 @@ Drivers/Aqara P1 Motion Sensor/PLAN.md
 Drivers/Aqara P100 Multi-State Sensor/BUGS.md
 Drivers/Aqara P100 Multi-State Sensor/TODO.md
 Drivers/Misc/tests/Bluetooth Methods Dumper.groovy
+
+docs/maintainer/MATTER_COMMISSIONING_LOG_2026-10-03.md
