@@ -81,11 +81,12 @@
  * ver. 2.2.0  2026-08-05 kkossev - added Temperature/Humidity Decimal Places preferences; new devices: _TZE204_rbbx5mfq, Excellux ZS-300TF soil tester (_TZE284_hdml1aav), SNZB-02 clone (_TZ3000_utwgoauk); bug fixes (details in CHANGELOG.md)
  * ver. 2.2.1  2026-08-29 kkossev - DS18B20 relay and probe child devices keep their custom names and automations after a power cycle, rejoin or Initialize @pauljneil2 ; bug fixes (details in CHANGELOG.md)
  * ver. 2.2.2  2026-10-06 kkossev - added TS0601 _TZE284_qf5mzewi temperature/humidity sensor support (not yet hub-tested)
+ * ver. 2.2.3  2026-12-07 kkossev - (dev. branch) fixed TS0222 illuminance readings
  *
 */
 
-@Field static final String VERSION = '2.2.2'
-@Field static final String TIME_STAMP = '2026/10/06 6:24 AM'
+@Field static final String VERSION = '2.2.3'
+@Field static final String TIME_STAMP = '2026/12/07 2:17 PM'
 
 import groovy.json.*
 import groovy.transform.Field
@@ -524,8 +525,12 @@ def parse(String description) {
     checkDriverVersion()
     setPresent()
     Map statsMap = stringToJsonMap(state.stats); try { statsMap['rxCtr']++ } catch (e) { statsMap['rxCtr'] = 1 }; state.stats = mapToJsonString(statsMap)
-    if (settings?.logEnable) { log.debug "${device.displayName} parse() descMap =${zigbee.parseDescriptionAsMap(description)} description = ${description}" }
-    if (description?.startsWith('catchall:') || description?.startsWith('read attr -')) {
+    boolean isIasMessage = description?.startsWith('zone status') || description?.startsWith('zone report')
+    if (settings?.logEnable && !isIasMessage) { log.debug "${device.displayName} parse() descMap =${zigbee.parseDescriptionAsMap(description)} description = ${description}" }
+    if (isIasMessage) {
+        parseIasMessage(description)
+    }
+    else if (description?.startsWith('catchall:') || description?.startsWith('read attr -')) {
         Map descMap = zigbee.parseDescriptionAsMap(description)
         if (descMap.clusterInt == 0x0001 && descMap.commandInt != 0x07 && descMap?.value) {
             if (descMap.attrInt == 0x0021) {
@@ -642,6 +647,20 @@ def parse(String description) {
     //
     if (isPendingConfig()) {
         ConfigurationStateMachine()
+    }
+}
+
+void parseIasMessage(String description) {
+    try {
+        Map zs = zigbee.parseZoneStatusChange(description)
+        if (zs == null) {
+            logWarn "parseIasMessage: unable to decode ${description}"
+            return
+        }
+        logDebug "IAS zone status: ${zs}"
+    }
+    catch (e) {
+        logWarn "parseIasMessage: ${e.message} (description: ${description})"
     }
 }
 
@@ -906,7 +925,7 @@ def processTuyaDP( descMap, dp, dp_id, fncmdPar) {
             }
             break
         case 0x02 : // humidity % for most of the Tuya EF00 models; 'TS0601_Contact'illuminance; 'TS0601_Contact'0 battery %
-            if (getModelGroup() in ['TS0601_AUBESS', 'TS0601_Illum_TH']) {
+            if (getModelGroup() in ['TS0601_AUBESS', 'TS0601_Illum_TH', 'TS0222_2']) {
                 illuminanceEventLux( safeToInt( fncmd ) )
             }
             else if (getModelGroup() == 'TS0601_Contact') {
