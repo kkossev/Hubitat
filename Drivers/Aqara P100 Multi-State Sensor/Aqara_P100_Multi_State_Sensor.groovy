@@ -108,6 +108,7 @@ metadata {
         attribute 'deviceMode', 'enum', ['object', 'door_window']
         attribute 'orientation', 'enum', ['face_up', 'face_down', 'vertical', 'tilt']
         attribute 'lastAction', 'enum', ['triple_tap', 'movement', 'vibration', 'orientation', 'fall']
+        attribute 'movementState', 'enum', ['unknown', 'movement', 'vibration', 'fall', 'stationary']
         attribute 'devicePosture', 'enum', ['unknown', 'normal', 'abnormal']
 
         command "configure", [[name: "Initialize the device after switching drivers. Will load device default values!" ]]
@@ -401,6 +402,9 @@ void parseAqaraClusterFCC0(String description, Map descMap, Map it) {
             break
 
         case "01EE":    // device_posture: normal=1, abnormal=2
+            if (getDeviceMode() != "door_window") {
+                break
+            }
             def posture = devicePostureMap[value]
             if (posture) {
                 sendEvent(name: "devicePosture", value: posture, type: "physical", descriptionText: "${device.displayName} device posture is ${posture}")
@@ -442,8 +446,12 @@ void parseAqaraClusterFCC0(String description, Map descMap, Map it) {
             logInfo "P100 registration handshake completed successfully"
             break
 
-        case "01F3":    // fires true on every detection but never resets — no signal beyond 'action', not exposed (Z2M)
-            logDebug "FCC0 attr 0x01F3 = 0x${it.value} (ignored)"
+        case "01F3":
+            // Startup settings reports can also include this flag.
+            if (descMap.command == "0A" && descMap.attrId == "01F3" && it.value == "01" &&
+                getDeviceMode() == "object" && device.currentValue("movementState") in ["movement", "vibration", "fall"]) {
+                sendEvent(name: "movementState", value: "stationary", type: "physical")
+            }
             break
 
         case "00DF":    // periodic diagnostic heartbeat TLV (RSSI, device temp, uptime counters) — undocumented, Z2M ignores it
@@ -465,6 +473,7 @@ void parseAqaraClusterFCC0(String description, Map descMap, Map it) {
 void clearStaleModeAttributes(String newMode) {
     if (newMode == "door_window") {
         // leaving object mode — remove object-mode-only attributes
+        device.deleteCurrentState("movementState")
         device.deleteCurrentState("lastAction")
         device.deleteCurrentState("orientation")
         device.deleteCurrentState("acceleration")
@@ -473,6 +482,10 @@ void clearStaleModeAttributes(String newMode) {
     } else if (newMode == "object") {
         // leaving door_window mode — remove door_window-mode-only attributes
         device.deleteCurrentState("contact")
+        device.deleteCurrentState("devicePosture")
+        if (getDeviceMode() == "object" && device.currentValue("movementState") == null) {
+            sendEvent(name: "movementState", value: "unknown", type: "digital")
+        }
         logInfo "cleared door_window-mode attributes (switched to object mode)"
     }
 }
@@ -531,6 +544,10 @@ void parseActionEvent(int actionValue) {
     if (getDeviceMode() != "object") {
         logDebug "ignored action event '${actionName}' in door_window mode"
         return
+    }
+
+    if (actionName in ["movement", "vibration", "fall"]) {
+        sendEvent(name: "movementState", value: actionName, type: "physical")
     }
 
     logInfo "action: ${actionName}"
@@ -1183,6 +1200,12 @@ static String driverVersionAndTimeStamp() { version() + ' ' + timeStamp() }
 void checkDriverVersion() {
     if (state.driverVersion == null || driverVersionAndTimeStamp() != state.driverVersion) {
         logInfo "Updating the settings from driver version ${state.driverVersion} to ${driverVersionAndTimeStamp()}"
+        if (getDeviceMode() == "object") {
+            device.deleteCurrentState("devicePosture")
+            if (device.currentValue("movementState") == null) {
+                sendEvent(name: "movementState", value: "unknown", type: "digital")
+            }
+        }
         state.comment = COMMENT_WORKS_WITH
         initializeVars(fullInit = false)
         if (device.getDataValue('aqaraModel') == null) {
