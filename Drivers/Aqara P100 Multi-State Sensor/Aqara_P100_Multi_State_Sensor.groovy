@@ -402,6 +402,9 @@ void parseAqaraClusterFCC0(String description, Map descMap, Map it) {
             break
 
         case "01EE":    // device_posture: normal=1, abnormal=2
+            if (getDeviceMode() != "door_window") {
+                break
+            }
             def posture = devicePostureMap[value]
             if (posture) {
                 sendEvent(name: "devicePosture", value: posture, type: "physical", descriptionText: "${device.displayName} device posture is ${posture}")
@@ -479,6 +482,7 @@ void clearStaleModeAttributes(String newMode) {
     } else if (newMode == "object") {
         // leaving door_window mode — remove door_window-mode-only attributes
         device.deleteCurrentState("contact")
+        device.deleteCurrentState("devicePosture")
         if (getDeviceMode() == "object" && device.currentValue("movementState") == null) {
             sendEvent(name: "movementState", value: "unknown", type: "digital")
         }
@@ -1197,6 +1201,7 @@ void checkDriverVersion() {
     if (state.driverVersion == null || driverVersionAndTimeStamp() != state.driverVersion) {
         logInfo "Updating the settings from driver version ${state.driverVersion} to ${driverVersionAndTimeStamp()}"
         if (getDeviceMode() == "object") {
+            device.deleteCurrentState("devicePosture")
             if (device.currentValue("movementState") == null) {
                 sendEvent(name: "movementState", value: "unknown", type: "digital")
             }
