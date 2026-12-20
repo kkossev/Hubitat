@@ -19,13 +19,13 @@
  * ver. 3.3.4  2024-09-06 kkossev  - default Debig option is off; installationHeight is now a in meters;
  * ver. 3.4.0  2025-04-25 kkossev  - HE platfrom version 2.4.1.x decimal preferences range patch/workaround.
  * ver. 3.4.1  2025-07-27 kkossev  - Added event suppression for level/liquidDepth (threshold & interval) to reduce Zigbee/report spam.
- * ver. 3.5.0  2026-12-20 kkossev  - (dev. branch) added _TZE2841000000_7uqwvoua tank monitor profile.
+ * ver. 3.5.0  2026-12-20 kkossev  - (dev. branch) added _TZE2841000000_7uqwvoua profile and Tuya gateway status responses.
  *                                   
  *                                   TODO:
  */
 
 static String version() { "3.5.0" }
-static String timeStamp() {"2026/12/20 9:49 AM"}
+static String timeStamp() {"2026/12/20 3:21 PM"}
 
 @Field static final Boolean _DEBUG = false
 @Field static final Boolean _TRACE_ALL = false              // trace all messages, including the spammy ones
@@ -179,6 +179,40 @@ metadata {
             deviceJoinName: 'Morayelec Zigbee Tank Level Monitor (_7uqwvoua)'
     ]
 ]
+
+
+// Matches CHECK_ZIGBEE_GATEWAY_STATUS_CMD in the Tuya Zigbee Metering Plug driver.
+void customParseTuyaCluster(final Map descMap) {
+    if (descMap?.clusterInt != 0xEF00 || descMap?.command != '25' || descMap?.isClusterSpecific != true) {
+        standardParseTuyaCluster(descMap)
+        return
+    }
+    if (!(descMap.data instanceof List) || descMap.data.size() != 2 ||
+        !descMap.data.every { it instanceof String && it ==~ /(?i)[0-9a-f]{2}/ }) {
+        logDebug "Ignoring malformed Tuya gateway status request: data=${descMap.data}"
+        return
+    }
+    String epHex = descMap.sourceEndpoint
+    if (epHex == null || !(epHex ==~ /(?i)[0-9a-f]{2}/) || epHex == '00') {
+        logDebug "Ignoring Tuya gateway status request with invalid endpoint: ${epHex}"
+        return
+    }
+    epHex = epHex.toUpperCase()
+    String sequence = descMap.data.join().toUpperCase()
+    long nowTime = now()
+    Map lastReply = state.lastGatewayConnectionStatus
+    long elapsed = nowTime - ((lastReply?.time ?: 0) as Long)
+    if (lastReply?.sequence == sequence && lastReply?.endpoint == epHex && elapsed >= 0 && elapsed < 5000L) {
+        logDebug "Suppressed duplicate Tuya gateway status request: endpoint=${epHex} sequence=${sequence}"
+        return
+    }
+    // Echo the two MCU sequence bytes unchanged, then report gateway connected (01).
+    // Frame control 11 disables default responses; the ZCL sequence is independent of the MCU sequence.
+    List<String> cmds = ["he raw 0x${device.deviceNetworkId} 0x01 0x${epHex} 0xEF00 {11 ${getZclSeqNo()} 25 ${sequence}01} {0x0104}"]
+    sendZigbeeCommands(cmds)
+    state.lastGatewayConnectionStatus = [sequence:sequence, endpoint:epHex, time:nowTime]
+    logDebug "Tuya gateway status response sent: endpoint=${epHex} sequence=${sequence} status=01"
+}
 
 
 // called from standardProcessTuyaDP in the commonLib for each Tuya dp report in a Zigbee message
