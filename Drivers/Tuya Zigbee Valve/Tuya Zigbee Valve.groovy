@@ -60,7 +60,8 @@
  *  ver. 1.8.0 2026-07-11 kkossev - added SONOFF SWV-ZF2 dual-valve support with endpoint-aware control, child valves, and manual irrigation settings.
  *                                  various bugfixes;
  *  ver. 1.8.1 2026-07-11 kkossev - implemented brianwilson's (bdwilson) SONOFF SWV-ZF2 (Hydro DUO) improvements from https://github.com/bdwilson/hubitat/tree/master/Tuya-Zigbee-Valve
- *  ver. 1.8.2 2026-11-15 kkossev - (dev. branch) SWV-ZFU reporting fixes, quieter logs and US gallon option; bug fixes
+ *  ver. 1.8.2 2026-11-15 kkossev - SWV-ZFU reporting fixes, quieter logs and US gallon option; bug fixes
+ *  ver. 1.8.3 2026-12-20 rngarcia - GiEX waterConsumed (dp 0x6F) now reported with unit 'L' and a description text (PR #156)
  *
  *                                  Open TODO items are tracked in TODO.md in this folder.
  */
@@ -68,8 +69,8 @@ import groovy.json.*
 import groovy.transform.Field
 import hubitat.zigbee.zcl.DataType
 
-static String version() { '1.8.2' }
-static String timeStamp() { '2026/11/15 8:44 PM' }
+static String version() { '1.8.3' }
+static String timeStamp() { '2026/12/20 6:15 PM' }
 
 @Field static final Boolean _DEBUG = false                                      // disable it for the production release !
 @Field static final Boolean DEFAULT_DEBUG_LOGGING = true                        // disable it for the production release !
