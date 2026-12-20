@@ -42,6 +42,10 @@ The two component children are the authoritative devices for independent valve a
 
 ---
 
+## Version 1.8.3 (2026-12-20)
+
+* GiEX (`_TZE200_sh1btabb` and other GiEX models): `waterConsumed` from dp 0x6F is now reported with unit `L` and a description text, matching the other `waterConsumed` events. Contributed by rngarcia in PR #156.
+
 ## Version 1.8.2 (2026-11-15)
 
 * SWV-ZFU: correct byte order for irrigation duration and volume reports; reduce repeated description logs.
