@@ -19,12 +19,13 @@
  * ver. 3.3.4  2024-09-06 kkossev  - default Debig option is off; installationHeight is now a in meters;
  * ver. 3.4.0  2025-04-25 kkossev  - HE platfrom version 2.4.1.x decimal preferences range patch/workaround.
  * ver. 3.4.1  2025-07-27 kkossev  - Added event suppression for level/liquidDepth (threshold & interval) to reduce Zigbee/report spam.
+ * ver. 3.5.0  2026-12-20 kkossev  - (dev. branch) added _TZE2841000000_7uqwvoua tank monitor profile.
  *                                   
  *                                   TODO:
  */
 
-static String version() { "3.4.1" }
-static String timeStamp() {"2025/07/27 6:13 PM"}
+static String version() { "3.5.0" }
+static String timeStamp() {"2026/12/20 9:49 AM"}
 
 @Field static final Boolean _DEBUG = false
 @Field static final Boolean _TRACE_ALL = false              // trace all messages, including the spammy ones
@@ -147,6 +148,35 @@ metadata {
             refresh:        ['refreshQueryAllTuyaDP'],
             configuration : ['battery': false],
             deviceJoinName: 'Morayelec ME201WZ Zigbee Tank Level Monitor'
+    ],
+
+    // Structural donor: MOREYALEC_TUYA_ME201WZ; fingerprint verified in AugustoGeo's forum post #95.
+    // https://community.hubitat.com/t/release-tuya-zigbee-tank-level-monitor/141666/95
+    // DP114/115/116 reference: https://github.com/Koenkk/zigbee2mqtt/issues/33723
+    // Implemented unverified - this device's firmware and datapoints still require a device test.
+    'MOREYALEC_TUYA_7UQWVOUA'  : [
+            description   : 'Morayelec Zigbee Tank Level Monitor (_7uqwvoua, untested)',
+            models        : ['TS0601'],
+            device        : [type: 'Sensor', powerSource: 'dc', isSleepy:false],
+            capabilities  : ['Battery': false],
+            preferences   : ['upperLimit':'7', 'lowerLimit':'8', 'installationHeight':'115', 'liquidDepthMax':'116'],
+            commands      : ['resetStats':'resetStats', 'refresh':'refresh', 'initialize':'initialize', 'updateAllPreferences': 'updateAllPreferences', 'resetPreferencesToDefaults':'resetPreferencesToDefaults', 'validateAndFixPreferences':'validateAndFixPreferences', 'printFingerprints':'printFingerprints', 'printPreferences':'printPreferences'],
+            fingerprints  : [
+                [profileId:'0104', endpointId:'01', inClusters:'0000,E000,ED00,0001,0004,0005,0003,EF00', outClusters:'000A,0019', model:'TS0601', manufacturer:'_TZE2841000000_7uqwvoua', controllerType: 'ZGB', deviceJoinName: 'Morayelec Zigbee Tank Level Monitor (_7uqwvoua)'] // not tested!
+            ],
+            tuyaDPs:        [
+                [dp:1,   name:'liquidState',          type:'enum',    rw: 'ro', map:[0:'normal', 1:'low', 2:'high'], description:'Liquid level status'],
+                [dp:5,   name:'batteryVoltage',       type:'decimal', rw: 'ro', scale:10,  unit:'V',  description:'Power supply voltage'],
+                [dp:7,   name:'upperLimit',           type:'number',  rw: 'rw', min:0,   max:100, scale:1,   unit:'%', title:'<b>Upper Limit Setting</b>', description:'Liquid percentage to set high state (above this value)'],
+                [dp:8,   name:'lowerLimit',           type:'number',  rw: 'rw', min:0,   max:100, scale:1,   unit:'%', title:'<b>Lower Limit Setting</b>', description:'Liquid percentage to set low state (below this value)'],
+                [dp:22,  name:'level',                type:'number',  rw: 'ro', scale:1,   unit:'%', description:'Reported liquid level percentage'],
+                [dp:114, name:'liquidDepth',          type:'decimal', rw: 'ro', scale:100, unit:'m', description:'Liquid level depth'],
+                [dp:115, name:'installationHeight',   type:'decimal', rw: 'rw', min:0.1, max:5.0, scale:100, unit:'m', title:'<b>Installation Height</b>', description:'Height from sensor to tank bottom (meters). Review the retained value before saving.'],
+                [dp:116, name:'liquidDepthMax',       type:'decimal', rw: 'rw', min:0.1, max:5.0, scale:100, unit:'m', title:'<b>Liquid Depth Max</b>', description:'Depth from tank bottom to the full-water level (meters), corresponding to 100%. Review before saving.'],
+            ],
+            refresh:        ['refreshQueryAllTuyaDP'],
+            configuration : ['battery': false],
+            deviceJoinName: 'Morayelec Zigbee Tank Level Monitor (_7uqwvoua)'
     ]
 ]
 
@@ -224,6 +254,14 @@ List<String> customRefresh() {
 
 List<String> refreshQueryAllTuyaDP() {
     return queryAllTuyaDP()
+}
+
+List<String> customConfigureDevice() {
+    logDebug "customConfigureDevice()"
+    if (state.deviceProfile == 'MOREYALEC_TUYA_7UQWVOUA') {
+        return queryAllTuyaDP()
+    }
+    return []
 }
 
 void customUpdated() {
