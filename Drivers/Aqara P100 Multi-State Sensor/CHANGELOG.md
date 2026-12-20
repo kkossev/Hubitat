@@ -7,9 +7,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 pre-1.0 and versions are not semantic yet — the `0.1.x` series is the initial bring-up of a new
 device.
 
-> **0.1.6 is the current development bucket, not a cut release.** New work goes into the section
+> **0.1.7 is the current development bucket, not a cut release.** New work goes into the section
 > below until kkossev explicitly asks for a version bump; only then does a new heading get added
 > above it. This file therefore never carries an `[Unreleased]` heading.
+
+## [0.1.7] - 2026-12-20
+
+Contributed by `velkovb` in pull request #158, live-tested on a Hubitat C-8 with a P100
+(`lumi.vibration.agl002`, sensor firmware `0.0.0_0025`).
+
+### Added
+
+- New **`movementState`** attribute (object mode only): `unknown`, `movement`, `vibration`, `fall`,
+  `stationary`. It follows the last reported movement, vibration or fall, and changes to
+  `stationary` when the sensor reports that the activity has ended. Rules can now trigger when an
+  object has settled. Orientation changes are reported separately, so `movementState` can stay
+  `stationary` while the orientation changes.
+
+### Changed
+
+- **`devicePosture`** is now reported only in door/window mode, where the mounting check applies.
+  It is cleared when switching to object mode, and once on upgrade for devices already in object
+  mode.
+- `lastAction` events and the 3-second `acceleration` pulse are unchanged.
+
+### Developer notes
+
+- FCC0 attribute `0x01F3` was previously ignored. It is now handled only as a standalone
+  attribute report (command `0x0A`, primary `attrId` `01F3`, value `01`) in object mode after a
+  movement, vibration or fall, so the startup settings report bundled during pairing and read
+  responses are filtered. Reference: Zigbee2MQTT converter
+  [zigbee-herdsman-converters#12250](https://github.com/Koenkk/zigbee-herdsman-converters/pull/12250).
+- Known nits, deliberately left as they are: the `unknown` initialisation in
+  `clearStaleModeAttributes("object")` does not fire on a mode switch, because `getDeviceMode()`
+  still returns the previous mode at that point; the `stationary` event has no `descriptionText`.
 
 ## [0.1.6] - 2026-05-06
 

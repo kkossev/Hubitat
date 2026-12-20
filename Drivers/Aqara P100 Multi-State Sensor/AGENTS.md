@@ -8,7 +8,7 @@ Author: Krassimir Kossev (kkossev). License: Apache 2.0.
 
 Community thread: <https://community.hubitat.com/t/release-aqara-multi-state-sensor-p100-zigbee-driver-c8-only/163540>
 (recorded at line 4 of the driver and as `communityLink` in `packageManifest.json`)
-Current version: **0.1.6 (2026-05-06)** — see `version()` / `timeStamp()` at lines 29–30.
+Current version: **0.1.7 (2026-12-20)** — see `version()` / `timeStamp()` at lines 29–30.
 
 **Bug work:** a reviewed list of known bugs with exact locations, fixes and verification steps is in
 `BUGS.md` in this folder (written 2026-08-17 against v0.1.6). If you were asked to fix bugs in this
@@ -40,13 +40,13 @@ without confirmation.
 
 | File | Role |
 |---|---|
-| **`Aqara_P100_Multi_State_Sensor.groovy`** | **The production driver** (v0.1.6). The only `.groovy` file, and the only one you ever edit. `importUrl` points at the `development` branch copy of this exact path. |
+| **`Aqara_P100_Multi_State_Sensor.groovy`** | **The production driver** (v0.1.7). The only `.groovy` file, and the only one you ever edit. `importUrl` points at the `development` branch copy of this exact path. |
 | `AGENTS.md` | This guide. |
 | `BUGS.md` | Reviewed bug work-list (root AGENTS.md §9). **Local-only** — `.gitignore`d, not published. |
 | `CHANGELOG.md` | Keep a Changelog history, reconstructed from the driver's header history. |
 | `README.md` | User-facing. |
 | `TODO.md` | Open questions and unverified device behaviour. **Local-only** — `.gitignore`d, not published. The release thread is not yet analysed. |
-| `packageManifest.json` | HPM manifest. Version `0.1.6`, first HPM release dated 2026-08-17. **Only touch it at an HPM release kkossev has declared** — a manifest version trailing the driver is the normal state (root [PUBLISHING.md](../../PUBLISHING.md)). |
+| `packageManifest.json` | HPM manifest. Version `0.1.7`, released 2026-12-20 (first HPM release 2026-08-17). **Only touch it at an HPM release kkossev has declared** — a manifest version trailing the driver is the normal state (root [PUBLISHING.md](../../PUBLISHING.md)). |
 | `.hubitat\metadata.json` | Hubitat VS Code extension mapping (local file ↔ hub code id 5154). **Tool-managed — never hand-edit.** |
 
 **Absent by design:** no `.groovylintrc.json`, no `.code-workspace` (nothing to add to the workspace
@@ -97,7 +97,7 @@ One model only. There is no profile map and no model-predicate layer.
 
 **Credits:** the datapoint/attribute semantics come from `@absent42`'s Zigbee2MQTT external
 converter (<https://github.com/absent42/Aqara-P100-Sensor>), cited in the driver header. Testing
-credits: `@rad1` (v0.1.1), `@user1974` (v0.1.6).
+credits: `@rad1` (v0.1.1), `@user1974` (v0.1.6). Contribution: `velkovb` (v0.1.7, `movementState`, PR #158).
 
 ---
 
