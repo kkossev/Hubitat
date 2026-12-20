@@ -8,7 +8,7 @@ The P100 is not supported by any Hubitat inbuilt driver: it reports its state th
 manufacturer-specific cluster `0xFCC0` and through a repurposed door-lock cluster, neither of which
 the generic Zigbee drivers understand.
 
-> **Status: work in progress (v0.1.6).** Please report problems in the community thread, with debug
+> **Status: work in progress (v0.1.7).** Please report problems in the community thread, with debug
 > logs attached.
 
 The recommended way to install the driver is from Hubitat Package Manager
@@ -36,7 +36,8 @@ Support evidence, per the repository documentation convention:
 | Feature | Evidence |
 |---|---|
 | Pairing and fingerprint | **Reported** — corrected in v0.1.1 from real pairing data, tested by `@rad1` |
-| Object-mode action events, orientation, posture | **Implemented unverified** |
+| Object-mode action events, orientation | **Implemented unverified** |
+| `movementState` and door/window-only posture | **Confirmed** — Hubitat C-8 with P100 firmware `0.0.0_0025`, tested by `velkovb` (v0.1.7) |
 | Door/window contact reporting | **Implemented unverified** |
 | Battery reporting (voltage-derived) | **Reported** — reworked in v0.1.6 after feedback from `@user1974` |
 | Preference writes (sensitivity, report interval, detection toggles) | **Implemented unverified** |
@@ -60,11 +61,12 @@ discrete events rather than a continuous state:
 | `lastAction` | `movement`, `vibration`, `orientation`, `triple_tap`, `fall` | the event that just occurred |
 | `acceleration` | `active` / `inactive` | pulsed `active` for movement, vibration and fall, then automatically reset to `inactive` after 3 seconds |
 | `orientation` | `face_up`, `face_down`, `vertical`, `tilt` | current physical orientation |
-| `devicePosture` | `unknown`, `normal`, `abnormal` | `abnormal` usually means the sensor is mounted incorrectly or needs calibration |
+| `movementState` | `unknown`, `movement`, `vibration`, `fall`, `stationary` | the last reported activity; changes to `stationary` when the sensor reports the activity has ended |
 
 `acceleration` is what you want for most rules — it is a standard Hubitat capability, so it works
 with any app that accepts an acceleration sensor. Use `lastAction` when you need to distinguish
-*which* kind of event happened.
+*which* kind of event happened. Use `movementState` = `stationary` to trigger when the object has
+settled after moving.
 
 ### Door/window mode
 
@@ -73,6 +75,7 @@ Mount the two-part sensor on a door or window and it behaves as a plain contact 
 | Attribute | Values |
 |---|---|
 | `contact` | `open` / `closed` |
+| `devicePosture` | `unknown`, `normal`, `abnormal` — `abnormal` usually means the sensor is mounted incorrectly or needs calibration |
 
 The **Door/Window Type** preference (casement window, hopper window, composite window, hinged door)
 tells the device firmware what it is mounted on, which affects how it interprets its motion data.
@@ -86,8 +89,9 @@ tells the device firmware what it is mounted on, which affects how it interprets
 | `contact` | open / closed — door_window mode only |
 | `acceleration` | active / inactive — object mode only |
 | `lastAction` | the last detected event — object mode only |
+| `movementState` | movement / vibration / fall / stationary — object mode only |
 | `orientation` | current orientation — object mode only |
-| `devicePosture` | installation sanity check reported by the device |
+| `devicePosture` | installation sanity check reported by the device — door_window mode only |
 | `deviceMode` | the mode the device itself reports it is in |
 | `battery` | battery percentage, derived from voltage |
 | `batteryVoltage` | raw battery voltage |
@@ -167,6 +171,7 @@ confirmed, and automatically re-sends anything that did not land the next time y
 * ver. 0.1.4 2026-05-01 - more aqaraBlackMagic(); added Time cluster (0x000A) forced response; added ZDO handlers for End_Device_Timeout_Req (0x0036), Node_Desc_req (0x0002), Mgmt_Rtg_rsp (0x8032); added FCC0 attr 0x00FF handler for the device registration-response report
 * ver. 0.1.5 2026-05-03 - a forced Time cluster reply is sent after every FCC0 attr 0x00DF diagnostic heartbeat
 * ver. 0.1.6 2026-05-06 - bug fixes (tnx @user1974); battery level is derived from voltage only
+* ver. 0.1.7 2026-12-20 - added movementState attribute (object mode); devicePosture is shown only in door/window mode (tnx velkovb)
 
 A fuller, categorized history is in [CHANGELOG.md](CHANGELOG.md).
 

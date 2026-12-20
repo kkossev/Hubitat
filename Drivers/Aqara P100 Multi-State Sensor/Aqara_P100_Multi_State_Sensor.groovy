@@ -23,11 +23,12 @@
  * ver. 0.1.4 2026-05-01 kkossev  - more aqaraBlackMagic(); added Time cluster (0x000A) forced response; added ZDO handlers for End_Device_Timeout_Req (0x0036), Node_Desc_req (0x0002), Mgmt_Rtg_rsp (0x8032); added FCC0 attr 0x00FF handler for device registration-response report;
  * ver. 0.1.5 2026-05-03 kkossev  - a forced Time cluster reply is sent after every  FCC0 attr 0x00DF diagnostic heartbeat report;
  * ver. 0.1.6 2026-05-06 kkossev  - bugfixes (tnx @user1974); battery level is derived from voltage only 
+ * ver. 0.1.7 2026-12-20 velkovb  - added movementState attribute (object mode); devicePosture is shown only in door/window mode (details in CHANGELOG.md)
  *
  */
 
-static String version() { "0.1.6" }
-static String timeStamp() {"2026/05/06 8:32 PM"}
+static String version() { "0.1.7" }
+static String timeStamp() {"2026/12/20 5:45 PM"}
 
 import hubitat.device.HubAction
 import hubitat.device.Protocol
