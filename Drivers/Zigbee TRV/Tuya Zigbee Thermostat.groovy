@@ -31,15 +31,15 @@
  *                                   added TS0601 _TZE204_6ewjlefg VRF/VRV THERMOSTAT @gnat666 (testing)
  * ver. 3.6.1  2026-02-08 kkossev  - (dev. branch) TS0601 _TZE284_agcxaw3f standard device profile and improvements; STEEDSMT_VRF_VRV_THERMOSTAT commented out; added MOES_ZHT_S03_THERMOSTAT profile for TS0601 _TZE204_zxkwaztm (Moes ZHT‑S03)
  *                                   BOT_R15W_ZB_THERMOSTAT refactored;
- * ver. 3.6.2  2026-03-05 kkossev  - (dev. branch) static code Map optimization for size;
+ * ver. 3.6.2  2026-03-05 kkossev  - static code Map optimization for size;
+ * ver. 3.7.0  2026-12-21 kkossev  - (dev. branch) added Tuya TV02 / Moes TV01-ZB TRV profile (BSEED _TZE200_e9ba97vf and TV02 family); device profiles code size limit fixed
  *
  *                                   TODO: check all calibrationTemp vs temperatureCalibration attributes and unify;
  *                                   TODO: Tuya VRF Gateway : https://github.com/Koenkk/zigbee2mqtt/issues/18570 https://github.com/Koenkk/zigbee2mqtt/issues/23514 
- *                                   TODO: THE STATIC DEVICE PROFILE V3 CODE SIZE is nearly its LIMIT - refactoring needed ! (same as the mmWave driver - dynamic loading of V4 JSON profiles ...)
  */
 
-static String version() { '3.6.2' }
-static String timeStamp() { '2026/03/05 4:37 PM' }
+static String version() { '3.7.0' }
+static String timeStamp() { '2026/12/21 8:07 AM' }
 
 @Field static final Boolean _DEBUG = false
 
@@ -153,7 +153,10 @@ public boolean isBotR15w() { return getDeviceProfile() == 'BOT_R15W_ZB_THERMOSTA
 ]
 
 
-@Field static final Map deviceProfilesV3 = [    // https://github.com/jacekk015/zha_quirks
+// deviceProfilesV3 is built from static builder methods - each method has its own 64 KB bytecode limit (the static initializer was too large)
+@Field static final Map deviceProfilesV3 = trvProfiles() + thermostatProfiles()
+
+static Map trvProfiles() { return [    // https://github.com/jacekk015/zha_quirks
     // BRT-100-B0
     //              https://github.com/Koenkk/zigbee-herdsman-converters/blob/47f56c19a3fdec5f23e74f805ff640a931721099/src/devices/moes.ts#L282
     //              TODO - what is the difference between 'holidays' mode and 'ecoMode' ?  Which one to use to substitute the 'off' mode ?
@@ -476,8 +479,51 @@ public boolean isBotR15w() { return getDeviceProfile() == 'BOT_R15W_ZB_THERMOSTA
         configuration : [:]
     ],
 
+    'TUYA_TV02_TRV'   : [        // https://github.com/Koenkk/zigbee-herdsman-converters/blob/fd62d6d770f4319ac5b266b01b2b89844831d0ee/src/devices/tuya.ts#L12271-L12420 (TV02-Zigbee)
+        description   : 'Tuya TV02 / Moes TV01-ZB TRV',
+        device        : [models: ['TS0601'], type: 'TRV', powerSource: 'battery', isSleepy:false],
+        capabilities  : ['ThermostatHeatingSetpoint': true, 'ThermostatOperatingState': true, 'ThermostatSetpoint':true, 'ThermostatMode':true],
+        preferences   : ['windowOpenDetection':'8', 'childLock':'40', 'calibrationTemp':'27'],
+        defaultFingerprint: [profileId:'0104', endpointId:'01', inClusters:'0000,0004,0005,EF00', outClusters:'0019,000A', model:'TS0601', manufacturer:'_TZE200_e9ba97vf', deviceJoinName: 'Tuya TV02 TRV'],
+        fingerprints  : [
+            [model:'TS0601', manufacturer:'_TZE200_e9ba97vf', deviceJoinName: 'BSEED / Moes TV01-ZB TRV'],     // BSEED Melody / Zonnsmart TV01-ZG (user report 2026-12)
+            [model:'TS0601', manufacturer:'_TZE200_sur6q7ko'],      // not tested!  LSC Smart Connect 3012732
+            [model:'TS0601', manufacturer:'_TZE200_hue3yfsn'],      // not tested!
+            [model:'TS0601', manufacturer:'_TZE200_husqqvux'],      // not tested!  Tesla Smart TSL-TRV-TV01ZG
+            [model:'TS0601', manufacturer:'_TZE200_lnbfnyxd'],      // not tested!  Tesla Smart TSL-TRV-TV01ZG
+            [model:'TS0601', manufacturer:'_TZE200_fsow0qsk'],      // not tested!  Tesla Smart TSL-TRV-TV05ZG
+            [model:'TS0601', manufacturer:'_TZE200_lllliz3p'],      // not tested!
+            [model:'TS0601', manufacturer:'_TZE200_mudxchsu'],      // not tested!  TV05-ZG curve (holiday preset is enum 2)
+            [model:'TS0601', manufacturer:'_TZE200_7yoranx2'],      // not tested!  Moes TV01-ZB
+            [model:'TS0601', manufacturer:'_TZE200_kds0pmmv'],      // not tested!
+            [model:'TS0601', manufacturer:'_TZE200_py4cm3he'],      // not tested!  GIEX TV06
+            [model:'TS0601', manufacturer:'_TZE200_wsbfwodu'],      // not tested!  AlecoAir HA-08 THERMO
+            [model:'TS0601', manufacturer:'_TZE200_x9axofse'],      // not tested!  Moes ZTRV-ZX-TV02
+            [model:'TS0601', manufacturer:'_TZE200_lhzapfg9'],      // not tested!  EKF ETT-8
+            [model:'TS0601', manufacturer:'_TZE200_k1tumq4t'],      // not tested!
+        ],
+        tuyaDPs       : [
+            [dp:2,   name:'thermostatMode',     type:'enum',            rw: 'rw', defVal:'1', map:[0:'auto', 1:'heat', 2:'holiday', 3:'holiday'], title:'<b>Thermostat Mode</b>', description:'Preset (auto = schedule, heat = manual)'],    // tv02Preset
+            [dp:8,   name:'windowOpenDetection', type:'enum', dt: '01', rw: 'rw', defVal:'0', map:[0:'off', 1:'on'], title:'<b>Window Detection</b>',  description:'Window detection'],
+            [dp:10,  name:'antiFreeze',         type:'enum',  dt: '01', rw: 'ro', defVal:'0', map:[0:'off', 1:'on'], description:'Frost protection (AF)'],      // Z2M turns it off by sending dp2 = manual
+            [dp:16,  name:'heatingSetpoint',    type:'decimal',         rw: 'rw', min:5.0,   max:30.0, defVal:20.0, step:0.5, scale:10, unit:'°C', title: '<b>Current Heating Setpoint</b>', description:'Current heating setpoint'],
+            [dp:24,  name:'temperature',        type:'decimal',         rw: 'ro', defVal:20.0, scale:10, unit:'°C', description:'Temperature'],
+            [dp:27,  name:'calibrationTemp',    type:'decimal',         rw: 'rw', min:-5.0,  max:5.0,  defVal:0.0,  step:0.1, scale:10, unit:'°C', title:'<b>Calibration Temperature</b>', description:'Calibration Temperature'],
+            [dp:40,  name:'childLock',          type:'enum',  dt: '01', rw: 'rw', defVal:'0', map:[0:'off', 1:'on'], title:'<b>Child Lock</b>',  description:'Child lock'],
+            [dp:104, name:'comfortTemp',        type:'decimal',         rw: 'ro', defVal:20.0, scale:10, unit:'°C', description:'Comfort temperature'],
+            [dp:105, name:'ecoTemp',            type:'decimal',         rw: 'ro', defVal:17.0, scale:10, unit:'°C', description:'Eco temperature'],
+            [dp:107, name:'systemMode',         type:'enum',  dt: '01', rw: 'rw', defVal:'0', map:[0:'on', 1:'off'], description:'Heating stop (HS) inverted: off = valve fully closed'],     // TV02SystemMode
+        ],
+        supportedThermostatModes: ['off', 'heat', 'auto'],
+        refresh: ['pollTuya'],
+        deviceJoinName: 'Tuya TV02 / Moes TV01-ZB TRV',
+        configuration : [:]
+    ],
+] }
 
 // ---------------------------------------------------- thermostats ----------------------------------------------------
+
+static Map thermostatProfiles() { return [
 
     'TUYA/AVATTO_ME81H_THERMOSTAT'   : [       // https://github.com/Koenkk/zigbee-herdsman-converters/blob/3ec951e4c16310be29cec0473030827fb9a5bc23/src/devices/moes.ts#L97-L165 
         description   : 'Tuya/Avatto/Moes ME81H Thermostat',
@@ -763,7 +809,7 @@ public boolean isBotR15w() { return getDeviceProfile() == 'BOT_R15W_ZB_THERMOSTA
         supportedThermostatModes: ['off', 'heat', 'auto', 'eco', 'cool'],
         refresh: ['pollTuya'],
         configuration : [:]
-    ],    
+    ],
 
     'STEEDSMT_VRF_VRV_THERMOSTAT'   : [     // https://www.aliexpress.us/item/3256809455660487.html https://community.hubitat.com/t/release-tuya-zigbee-thermostats-and-trvs-driver/128916/127?u=kkossev 
         // Work In Progress - not tested yet! Not all DPs are known!
@@ -802,8 +848,8 @@ public boolean isBotR15w() { return getDeviceProfile() == 'BOT_R15W_ZB_THERMOSTA
         configuration : [:]
     ],
 
-    
-]
+
+] }
 
 /*
  * -----------------------------------------------------------------------------
