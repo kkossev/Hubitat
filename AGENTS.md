@@ -439,6 +439,15 @@ sandbox treats undefined *identifiers*, which is documented per-driver where it 
   press *Configure* on a battery-powered sleepy device. The house pattern is to queue commands and
   flush them on the next incoming packet. Some devices must be **re-paired** with the driver already
   installed, without deleting the device first.
+- **Re-pairing does not change the device profile (V3/V4).** Re-pairing an existing device runs
+  `configure()`, which sends configuration only. The profile is detected from the fingerprint only
+  while `state.deviceProfile` is empty or `UNKNOWN` (`shouldDetectDeviceProfile()` in
+  `deviceProfileLib` / `deviceProfileLibV4`), so a device that already has a profile, including one
+  the user forced manually, keeps it after a driver update and after re-pairing. To move such a
+  device to a new or corrected profile, tell the user to set the **Device Profile**
+  (`forcedProfile`) preference and click *Save Preferences*. *Load All Defaults* also re-detects the
+  profile, but it erases all settings and states. Never tell a user that re-pairing will switch the
+  profile.
 - **`tuyaBlackMagic()`** — Basic-cluster reads plus a write of `0x13` to attribute `0xFFDE` — is the
   required Tuya pairing wake-up ritual. It was removed once and deliberately restored. Leave it.
 - **Tuya EF00 command `0x24` is a time-sync request the driver must answer** (local + UTC). Tuya
