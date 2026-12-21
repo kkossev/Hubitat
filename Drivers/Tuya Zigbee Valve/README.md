@@ -42,6 +42,16 @@ The two component children are the authoritative devices for independent valve a
 
 ---
 
+## Version 1.8.4 (2026-12-21)
+
+* SWV-ZN series and SWV-ZF2: `lastValveOpenDuration` is now reported in **minutes** (unit `min`), as these models send it; the classic SWV still reports seconds. The exact duration remains in `lastIrrigationDuration`.
+* SWV-ZFE/ZFU: `rate` is reset to 0 when irrigation ends (the flow meter does not send a final zero).
+* SWV-ZFE/ZFU: `waterConsumed` is now a daily total built from each finished run's volume (these models have no daily-volume attribute). It restarts with the first run of a new day. SWV-ZNE/ZNU have no flow meter and do not report it.
+* SWV-ZFE/ZFU: fixed huge `lastValveOpenDuration` / `irrigationVolume` values. These valves send the two attributes in a different byte order in their periodic reports than in read responses; only the reports are now byte-swapped (previously SWV-ZFU only, and for both).
+* Thanks to Richard.Albert.Bryan for the SWV-ZFU test reports.
+
+**Validation status:** byte order, commanded close and the end-of-run read *Confirmed* on SWV-ZFE fw 1.1.0 (dry, no water connected). Rate reset with real flow, daily total with real volume and all SWV-ZFU behaviour: *Implemented unverified*.
+
 ## Version 1.8.3 (2026-12-20)
 
 * GiEX (`_TZE200_sh1btabb` and other GiEX models): `waterConsumed` from dp 0x6F is now reported with unit `L` and a description text, matching the other `waterConsumed` events. Contributed by rngarcia in PR #156.

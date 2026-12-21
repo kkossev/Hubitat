@@ -62,6 +62,7 @@
  *  ver. 1.8.1 2026-07-11 kkossev - implemented brianwilson's (bdwilson) SONOFF SWV-ZF2 (Hydro DUO) improvements from https://github.com/bdwilson/hubitat/tree/master/Tuya-Zigbee-Valve
  *  ver. 1.8.2 2026-11-15 kkossev - SWV-ZFU reporting fixes, quieter logs and US gallon option; bug fixes
  *  ver. 1.8.3 2026-12-20 rngarcia - GiEX waterConsumed (dp 0x6F) now reported with unit 'L' and a description text (PR #156)
+ *  ver. 1.8.4 2026-12-21 kkossev - SWV-ZN/ZF2: lastValveOpenDuration is reported in minutes; rate is reset to 0 when irrigation ends; SWV-ZFU/ZFE daily waterConsumed is built from each run's volume (no 0x500F on ZN); SWV-ZFE/ZFU huge duration/volume values fixed; thanks Richard.Albert.Bryan
  *
  *                                  Open TODO items are tracked in TODO.md in this folder.
  */
@@ -69,8 +70,8 @@ import groovy.json.*
 import groovy.transform.Field
 import hubitat.zigbee.zcl.DataType
 
-static String version() { '1.8.3' }
-static String timeStamp() { '2026/12/20 6:15 PM' }
+static String version() { '1.8.4' }
+static String timeStamp() { '2026/12/21 7:19 AM' }
 
 @Field static final Boolean _DEBUG = false                                      // disable it for the production release !
 @Field static final Boolean DEFAULT_DEBUG_LOGGING = true                        // disable it for the production release !
@@ -235,6 +236,7 @@ Integer getSonoffFwVersion() {   // zero-padded '00001004' -> 1004; dotted '1.0.
 }
 boolean isSonoffFwGte(Integer v) { return getSonoffFwVersion() >= v }
 boolean isSonoffZFU()            { return isSonoffZN() && device.getDataValue('model') == 'SWV-ZFU' && device.getDataValue('manufacturer') == 'SONOFF' }
+boolean isSonoffZNFlow()         { return isSonoffZN() && device.getDataValue('model') in ['SWV-ZFU', 'SWV-ZFE'] }    // ZN series models with a flow meter
 boolean isSonoffZN()             { return getModelGroup().contains('SONOFF_SWV_ZN') }  // Sonoff SWV-ZN series (SWV-ZNE, SWV-ZFE, SWV-ZNU, SWV-ZFU)
 boolean isSonoffZF2()            { return getModelGroup().contains('SONOFF_SWV_ZF2') }
 
@@ -692,7 +694,7 @@ void parse(String description) {
                     parseFlowMeasurementCluster(it)
                 }
                 else if (it.cluster == 'FC11') {
-                    parseSonoffCluster(it + [encoding:descMap.encoding, data:descMap.data], description, descMap.sourceEndpoint ?: descMap.endpoint)
+                    parseSonoffCluster(it + [encoding:descMap.encoding, data:descMap.data, command:descMap.command], description, descMap.sourceEndpoint ?: descMap.endpoint)
                 }
                 else if (it.cluster == 'FC57') {
                     logDebug "Sonoff private cluster=0xFC57 attr=${it.attrId} encoding=${descMap.encoding} raw=${it.value} decimal=${safeHexToInt(it.value)} additionalAttrs=${descMap.additionalAttrs}"
@@ -977,6 +979,7 @@ void sendSwitchEvent(final String switchValue) {
     sendEvent(map)
     // added 02/15/2025 - send a switch event as well for compatibility with Alexa and Google Home and Apple HomeKit
     sendEvent(name: 'switch', value: value == 'open' ? 'on' : 'off', descriptionText: map.descriptionText)
+    if (isSonoffZN() && value == 'closed') { resetSonoffZnRate('valve closed') }    // genOnOff close may not be followed by a 501F 'end'; no event if rate is already 0
     clearIsDigital()
 }
 
@@ -1482,18 +1485,20 @@ void parseSonoffCluster(Map it, String description, sourceEndpoint=null) {
     String zf2Endpoint = isSonoffZF2() ? normalizeZF2Endpoint(sourceEndpoint) : '01'
     if (isSonoffZF2() && zf2Endpoint == null) { return }
     long irrigationValue = intValue
-    if (isSonoffZFU() && it.attrId in ['5006', '5007']) {
-        // SWV-ZFU reports these UINT32 attributes in big-endian order (Zigbee2MQTT).
-        if (!(it.value ==~ /(?i)[0-9a-f]{8}/)) { logWarn "Invalid SWV-ZFU ${it.attrId} UINT32 value: ${it.value}"; return }
+    if (isSonoffZNFlow() && it.attrId in ['5006', '5007'] && it.command == '0A') {
+        // SWV-ZFE/ZFU send these UINT32 attributes big-endian in attribute reports (0x0A), but little-endian in
+        // read attribute responses (0x01) - verified on SWV-ZFE fw 1.1.0. Only the reports need the byte swap.
+        if (!(it.value ==~ /(?i)[0-9a-f]{8}/)) { logWarn "Invalid ${device.getDataValue('model')} ${it.attrId} UINT32 value: ${it.value}"; return }
         irrigationValue = Long.parseLong(it.value[6..7] + it.value[4..5] + it.value[2..3] + it.value[0..1], 16)
     }
     String reportedVolumeUnit = isSonoffZFU() && settings?.reportedVolumeUnitPreference == 'US gallon' ? 'gal' : 'L'
     switch (it.attrId) {
-        case '5006' :   // Real-time irrigation duration (0..86400, seconds)
-            logDebug "Sonoff cluster 0x${it.cluster} attribute ${it.attrId} value is ${irrigationValue} (raw: ${it.value})"
-            descText = "lastValveOpenDuration is ${irrigationValue} seconds"
+        case '5006' :   // Real-time irrigation duration: seconds on the classic SWV, minutes on SWV-ZN and SWV-ZF2 (Z2M sonoff.ts)
+            String durationUnit = (isSonoffZN() || isSonoffZF2()) ? 'min' : 's'
+            logDebug "Sonoff cluster 0x${it.cluster} attribute ${it.attrId} value is ${irrigationValue} ${durationUnit} (raw: ${it.value})"
+            descText = "lastValveOpenDuration is ${irrigationValue} ${durationUnit == 'min' ? 'minutes' : 'seconds'}"
             boolean durationChanged = !isSonoffZFU() || device.currentValue('lastValveOpenDuration') == null || device.currentValue('lastValveOpenDuration').toString() != irrigationValue.toString()
-            sendZF2PortEvent(zf2Endpoint, [name:'lastValveOpenDuration', value:irrigationValue, descriptionText:descText, type:'physical'])
+            sendZF2PortEvent(zf2Endpoint, [name:'lastValveOpenDuration', value:irrigationValue, unit:durationUnit, descriptionText:descText, type:'physical'])
             if (durationChanged) { logInfo "${descText}" }
             break
         case '5007' :   // Real-time Irrigation Volume (0..1000, divisor:10, unit: 'L')
@@ -1505,6 +1510,25 @@ void parseSonoffCluster(Map it, String description, sourceEndpoint=null) {
             if (isSonoffZFU()) { volumeEvent.unit = reportedVolumeUnit }
             sendEvent(volumeEvent)
             if (volumeChanged) { logInfo "${descText}" }
+            if (isSonoffZNFlow() && state.states != null && state.states['znPendingRunVolume'] != null) {
+                // Read requested by readSonoffZnRunVolume() after a 501F 'end': 0x5007 now holds the finished run's total (L).
+                // ZN has no 0x500F, so the daily total is accumulated here; it restarts on the first run of a new day.
+                Long requestedAt = state.states['znPendingRunVolume'] as Long
+                state.states.remove('znPendingRunVolume')
+                if (now() - requestedAt <= 60000L) {
+                    String today = new Date().format('yyyy-MM-dd', location.timeZone ?: TimeZone.getDefault())
+                    Long dailyLiters = state.states['znDailyDate'] == today ? ((state.states['znDailyLiters'] ?: 0) as Long) : 0L
+                    dailyLiters += irrigationValue
+                    state.states['znDailyDate'] = today
+                    state.states['znDailyLiters'] = dailyLiters
+                    Number reportedDaily = reportedVolumeUnit == 'gal' ? (dailyLiters / 3.785411784).setScale(3, java.math.RoundingMode.HALF_UP) : dailyLiters
+                    String dailyText = "waterConsumed today is ${reportedDaily} ${reportedVolumeUnit} (last run ${reportedIrrigationVolume} ${reportedVolumeUnit})"
+                    sendEvent(name: 'waterConsumed', value: reportedDaily, unit: reportedVolumeUnit, descriptionText: dailyText, type: 'digital')
+                    logInfo "${dailyText}"
+                } else {
+                    logDebug 'SWV-ZN run volume read response is stale; not added to the daily waterConsumed'
+                }
+            }
             break
         case '5008' :   // Cyclic Timed Irrigation // data type: Char string      0x0A 01 01 00 00 04 B0 00 00 0E 10
             //                                                      raw: E9D701FC11 0A 08 50 42 00,
@@ -1687,6 +1711,8 @@ void parseSonoffCluster(Map it, String description, sourceEndpoint=null) {
                             sendZF2PortEvent(zf2Endpoint, [name:'irrigationEndTime', value:actualEndStr, descriptionText:"irrigationEndTime is ${actualEndStr}", type:'physical'])
                             sendZF2PortEvent(zf2Endpoint, [name:'lastIrrigationDuration', value:durationStr, descriptionText:"lastIrrigationDuration is ${durationStr}", type:'physical'])
                             logInfo "501F: irrigationEndTime=${actualEndStr} lastIrrigationDuration=${durationStr}"
+                            if (!isSonoffZF2()) { resetSonoffZnRate('irrigation ended') }    // ZF2: two outlets share one flow meter
+                            if (isSonoffZNFlow()) { runIn(5, 'readSonoffZnRunVolume', [overwrite: true]) }
                         }
                     } else if (schedStatus == 0) {
                         // 18-byte form (start): no deviceCurrentTime; use stored offset from previous running/end or approximate
@@ -1721,10 +1747,29 @@ void parseSonoffCluster(Map it, String description, sourceEndpoint=null) {
                 logWarn "501F irrigationScheduleStatus parse error: ${e}"
             }
             break
+        case '501B' :   // hourIrrigationVolume (SWV-ZFE/ZFU) - not decoded yet
+        case '501C' :   // hourIrrigationDuration (SWV-ZN series) - not decoded yet
+            logDebug "Sonoff cluster 0x${it.cluster} attribute ${it.attrId} (${it.attrId == '501B' ? 'hourIrrigationVolume' : 'hourIrrigationDuration'}) raw: ${it.value}"
+            break
         default :
             logDebug "Sonoff cluster 0x${it.cluster} <b>unknown attribute ${it.attrId}</b> value is ${intValue} (raw: ${it.value})"
             break
     }
+}
+
+// SWV-ZN: 0x0404 is reported only while water flows (never a final 0) and refresh() does not read it, so clear a stale rate when irrigation ends.
+void resetSonoffZnRate(String reason) {
+    if (!isSonoffZN() || safeToDouble(device.currentValue('rate')) == 0.0) { return }
+    String descText = "rate is 0 (${reason})"
+    sendEvent(name: 'rate', value: 0.0, unit: 'm³/h', descriptionText: descText, type: 'digital')
+    logInfo "${descText}"
+}
+
+// SWV-ZFE/ZFU: after a 501F 'end', 0x5007 holds the finished run's volume; the 0x5007 handler adds it to the daily waterConsumed.
+void readSonoffZnRunVolume() {
+    if (state.states == null) { state.states = [:] }
+    state.states['znPendingRunVolume'] = now()
+    sendZigbeeCommands(zigbee.readAttribute(0xFC11, [0x5006, 0x5007], [:], 201))
 }
 
 void parseFlowMeasurementCluster(Map it) {
@@ -2015,11 +2060,10 @@ void refresh() {
         if (isSonoffZN() || isSonoffZF2()) {
             cmds += zigbee.readAttribute(0xFC11, 0x501D, [:], delay = 200)
         }
-        // Endpoint 1 owns shared volume/fault settings. ZF2 does not declare 0x500F.
-        if (isSonoffZF2()) {
+        // Endpoint 1 owns shared volume/fault settings. SWV-ZN and SWV-ZF2 do not declare 0x500F (daily volume); only the classic SWV reads it.
+        if (isSonoffZN() || isSonoffZF2()) {
             cmds += zigbee.readAttribute(0xFC11, [0x5006, 0x5007, 0x500C], [:], delay = 201)
         } else {
-            // Common attributes for the classic SWV and ZN series.
             cmds += zigbee.readAttribute(0xFC11, [0x5006, 0x5007, 0x500C, 0x500F], [:], delay = 201)
         }
         if (!(isSonoffZN() || isSonoffZF2())) {

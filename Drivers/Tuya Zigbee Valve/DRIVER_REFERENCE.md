@@ -33,16 +33,16 @@ Which attributes appear depends on the connected model — only the ones the dev
 - **healthStatus** — `online`/`offline` presence indicator: any received message marks the device online, three missed 3-hourly health checks mark it offline.
 - **rtt** — round-trip time of the last Ping in milliseconds, or `timeout` if no reply arrived within 6 seconds.
 - **lqi** / **rssi** — Zigbee link quality and signal strength, reported by Sonoff valves.
-- **rate** — current water flow in m³/h (classic Sonoff SWV).
+- **rate** — current water flow in m³/h (classic Sonoff SWV, SWV-ZFE/ZFU). On SWV-ZFE/ZFU it is reset to 0 when irrigation ends.
 - **timerState** — irrigation timer state (`disabled`, `active (on)`, `enabled (off)`) reported by GiEX and Saswell timers.
 - **timerTimeLeft** — remaining irrigation time: in seconds for Saswell, in minutes for TZE284 (first valve) and TS0049.
 - **timerTimeLeft2** — remaining countdown for the second TZE284 valve, in minutes.
-- **lastValveOpenDuration** — how long the (last) irrigation ran, in seconds (Saswell, TZE284 and Sonoff models). Reset to a `***` placeholder when a Sonoff valve is commanded open.
+- **lastValveOpenDuration** — how long the (last) irrigation ran: in seconds for Saswell, TZE284 and the classic Sonoff SWV; in minutes for SWV-ZN series and SWV-ZF2 (the exact duration is in `lastIrrigationDuration`). Reset to a `***` placeholder when a Sonoff valve is commanded open.
 - **lastValveOpenDuration2** — the same for the second TZE284 valve, in seconds.
 - **weatherDelay** — Saswell rain-delay setting: `disabled`, `24h`, `48h` or `72h`.
 - **irrigationStartTime** / **irrigationEndTime** — when the last irrigation started/ended: a text value from GiEX or a formatted date/time from Sonoff. Reset to a `****-**-**` placeholder when a Sonoff valve is commanded open.
 - **lastIrrigationDuration** — GiEX last-watering duration as a text value, e.g. `00:01:10,0`.
-- **waterConsumed** — accumulated water usage in liters: GiEX total or Sonoff SWV daily volume.
+- **waterConsumed** — accumulated water usage in liters: GiEX total, Sonoff SWV daily volume, or (SWV-ZFE/ZFU) a daily total built from each finished run's volume, restarted by the first run of a new day. SWV-ZFU can report it in US gallons.
 - **irrigationVolume** — real-time volume of the current Sonoff irrigation, in liters.
 - **irrigationDuration** — the configured auto-off duration as shown to the user (`disabled` when 0), updated by `setIrrigationTimer`; the FrankEver FK_V02 also reports it from the device, in seconds.
 - **irrigationCapacity** — the configured auto-off volume target in liters, echoed by the `setIrrigationCapacity` command (GiEX/Saswell).
