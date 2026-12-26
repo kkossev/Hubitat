@@ -30,7 +30,8 @@
  * ver. 4.2.2  2026-06-27 kkossev  - added HOBEIAN ZG-204ZK 24 GHz Human Presence Detector (TS0601 _TZE200_ka8l86iu)
  * ver. 4.2.3  2026-06-28 kkossev  - added ignoreSSLIssues=true for HTTPS profile JSON downloads;
  * ver. 4.2.4  2026-07-09 kkossev  - mutiple bug fixes
- * ver. 4.2.5  2026-08-30 kkossev  - (dev.branch) added support for SONOFF SNZB-06P24 Presence Sensor
+ * ver. 4.2.5  2026-08-30 kkossev  - аdded support for SONOFF SNZB-06P24 Presence Sensor
+ * ver. 4.2.6  2026-12-26 kkossev  - (dev. branch) added iHseno battery presence sensor (_TZE284_debczeci); fixed manual Device Profile switching
  *
  *                                   TODO: new info page on WiKi
  *                                   TODO: Show both the profile key and the profile name in the Preferences page!
@@ -40,8 +41,8 @@
  *                                   TODO: 
 */
 
-static String version() { "4.2.5" }
-static String timeStamp() {"2026/08/30 07:38 AM"}
+static String version() { "4.2.6" }
+static String timeStamp() {"2026/12/26 11:05 PM"}
 
 @Field static final Boolean _DEBUG = false           // debug commands
 @Field static final Boolean _TRACE_ALL = false      // trace all messages, including the spammy ones
@@ -329,9 +330,12 @@ void customUpdated() {
     // the forcedProfile check entirely - Hubitat's 'settings' binding does not reflect updateSetting()/
     // removeSetting() calls made earlier in the same run, so settings.forcedProfile can look stale here
     // even though it was just correctly synced (or deleted) moments ago in this very execution.
-    boolean justAutoDetected = state.profilesV4?.justAutoDetected == true
-    if (state.profilesV4 != null) { state.profilesV4['justAutoDetected'] = false }
+    // Compared by time: 'state' outlives the execution, so a detection that is not followed by updated() must not
+    // make the user's next manual profile change be ignored.
+    boolean justAutoDetected = (now() - ((state.profilesV4?.autoDetectedAt ?: 0) as Long)) < 5000
+    if (state.profilesV4 != null) { state.profilesV4.remove('autoDetectedAt') }
 
+    boolean profileChanged = false
     if (justAutoDetected) {
         logDebug "customUpdated: profile was just freshly auto-detected in this run (deviceProfile=${state.deviceProfile}) - skipping forcedProfile check (settings may be stale within this execution)"
     }
@@ -340,7 +344,7 @@ void customUpdated() {
         String lastAutoSyncedProfile = state.profilesV4?.lastAutoSyncedProfile
         logDebug "current state.deviceProfile=${state.deviceProfile}, settings.forcedProfile=${settings?.forcedProfile}, getProfileKey()=${forcedProfileKey}, lastAutoSyncedProfile=${lastAutoSyncedProfile}"
         if (forcedProfileKey != state.deviceProfile) {
-            if (forcedProfileKey == lastAutoSyncedProfile) {
+            if (forcedProfileKey == lastAutoSyncedProfile && shouldDetectDeviceProfile()) {    // only while undetected: re-selecting the auto-detected profile after a manual change is deliberate
                 // forcedProfile still holds whatever auto-detection itself last wrote there (e.g. a stale
                 // value left over from a previous device that used to occupy this DNI) - state.deviceProfile
                 // has since been (re)detected to something else, so trust the fresh fingerprint match instead
@@ -351,9 +355,10 @@ void customUpdated() {
                 // this is a deliberate user-chosen override, honor it
                 logInfo "changing the device profile from ${state.deviceProfile} to ${forcedProfileKey}"
                 state.deviceProfile = forcedProfileKey
+                g_currentProfilesV4?.remove(device?.deviceNetworkId)    // drop the cached old profile, otherwise its DPs and preferences stay in use
                 initializeVars(fullInit = false)
-                resetPreferencesToDefaults(debug = true)
-                logInfo 'press F5 to refresh the page'
+                profileChanged = true
+                runIn(2, 'applyNewProfilePreferences', [overwrite: true])
             }
         }
     }
@@ -363,12 +368,26 @@ void customUpdated() {
     }
 
     // Itterates through all settings and calls setPar() for each setting
-    updateAllPreferences()
+    // (not right after a profile change - the settings still hold the values of the previous profile)
+    if (justAutoDetected) { runIn(2, 'updateAllPreferences', [overwrite: true]) }   // Load All Defaults: the settings still hold the old values in this run
+    else if (!profileChanged) { updateAllPreferences() }
 
     if (getDeviceProfile() == 'SONOFF_SNZB-06P_RADAR') {
         setRefreshRequest() 
         runIn(2, customRefresh, [overwrite: true])
     }
+}
+
+// Scheduled by customUpdated() after a manual profile change. Must run after Save Preferences has completed, because
+// the platform writes the values submitted from the page (the previous profile's ones) over any updateSetting() made in updated().
+void applyNewProfilePreferences() {
+    logDebug "applyNewProfilePreferences: deviceProfile=${state.deviceProfile}"
+    DEVICE?.preferences?.each { name, value ->
+        if (!(value.toString() in ['true', 'false'])) { device.removeSetting(name.toString()) }   // some preferences have no default value to overwrite the old one
+    }
+    resetPreferencesToDefaults(true)
+    runIn(1, 'updateAllPreferences', [overwrite: true])     // in a new execution, 'settings' are not refreshed in this one
+    logInfo 'press F5 to refresh the page'
 }
 
 void customResetStats() {
@@ -380,6 +399,7 @@ void customResetStats() {
 void customInitialize() {
     logDebug "customInitialize()"
     g_OneTimeProfileLoadAttempted = false
+    g_currentProfilesV4?.remove(device?.deviceNetworkId)    // Load All Defaults re-detects the profile - drop the cached old one
     /*
     clearProfilesCache()    // deviceProfileLib
     ensureProfilesLoaded()
@@ -399,7 +419,7 @@ void customInitializeVars(final boolean fullInit=false) {
     if (fullInit == true || state.motionStarted == null) { state.motionStarted = unix2formattedDate(now()) }
     if (fullInit == true || state.gitHubV4 == null) { state.gitHubV4 = [:] }
     // NOT unconditionally reset on fullInit like the other state maps above: setDeviceNameAndProfile() (called
-    // earlier in this same fullInit cycle, just above) may have already written lastAutoSyncedProfile/justAutoDetected
+    // earlier in this same fullInit cycle, just above) may have already written lastAutoSyncedProfile/autoDetectedAt
     // into it - wiping it here would erase that and reintroduce the stale-forcedProfile-wins bug on every full reset.
     if (state.profilesV4 == null) { state.profilesV4 = [:] }
     if (fullInit || settings?.healthCheckInterval == null) { device.updateSetting('healthCheckInterval', [value: '60', type: 'enum']) }
@@ -821,7 +841,6 @@ void test(String par) {
 
 
 // /////////////////////////////////////////////////////////////////// Libraries //////////////////////////////////////////////////////////////////////
-
 // ~~~~~ start include (144) kkossev.commonLib ~~~~~
 /* groovylint-disable CompileStatic, DuplicateListLiteral, DuplicateMapLiteral, DuplicateNumberLiteral, DuplicateStringLiteral, ImplicitClosureParameter, ImplicitReturnStatement, InsecureRandom, LineLength, MethodCount, MethodReturnTypeRequired, MethodSize, NglParseError, NoDouble, ParameterName, PublicMethodsBeforeNonPublicMethods, StaticMethodsBeforeInstanceMethods, UnnecessaryGetter, UnnecessaryGroovyImport, UnnecessaryObjectReferences, UnnecessaryPackageReference, UnnecessaryPublicModifier, UnnecessarySetter, UnusedImport, UnusedPrivateMethod, VariableName */ // library marker kkossev.commonLib, line 1
 library( // library marker kkossev.commonLib, line 2
@@ -2506,7 +2525,7 @@ static String timeToHMS(final int time) { // library marker kkossev.commonLib, l
 library( // library marker kkossev.deviceProfileLibV4, line 2
     base: 'driver', author: 'Krassimir Kossev', category: 'zigbee', description: 'Device Profile Library', name: 'deviceProfileLibV4', namespace: 'kkossev', // library marker kkossev.deviceProfileLibV4, line 3
     importUrl: 'https://raw.githubusercontent.com/kkossev/Hubitat/refs/heads/development/Libraries/deviceProfileLib.groovy', documentationLink: 'https://github.com/kkossev/Hubitat/wiki/libraries-deviceProfileLib', // library marker kkossev.deviceProfileLibV4, line 4
-    version: '4.1.2' // library marker kkossev.deviceProfileLibV4, line 5
+    version: '4.1.3' // library marker kkossev.deviceProfileLibV4, line 5
 ) // library marker kkossev.deviceProfileLibV4, line 6
 /* // library marker kkossev.deviceProfileLibV4, line 7
  *  Device Profile Library V4 // library marker kkossev.deviceProfileLibV4, line 8
@@ -2530,2601 +2549,2600 @@ library( // library marker kkossev.deviceProfileLibV4, line 2
  * ver. 4.1.1  2026-06-28 kkossev  - add ignoreSSLIssues=true for HTTPS profile JSON downloads; // library marker kkossev.deviceProfileLibV4, line 26
  * ver. 4.1.2  2026-07-09 kkossev  - fixed forceDisposeV4Profiles() log message; standardized custom profile filename state key to 'customJSONFilename'; removed stale 'customFilename' key on revert to standard profiles; // library marker kkossev.deviceProfileLibV4, line 27
  *                                   fixed clearProfilesCache() not resetting cooldown flag, causing loadStandardProfilesFromGitHub() to fail after a prior load error; fixed wrong log prefix in downloadFromGitHubAndSaveToHE(); // library marker kkossev.deviceProfileLibV4, line 28
- * // library marker kkossev.deviceProfileLibV4, line 29
- *                                   TODO - updateStateUnknownDPs() from the earlier versions of 4 in 1 driver // library marker kkossev.deviceProfileLibV4, line 30
- * // library marker kkossev.deviceProfileLibV4, line 31
-*/ // library marker kkossev.deviceProfileLibV4, line 32
-
-static String deviceProfileLibVersion()   { '4.1.2' } // library marker kkossev.deviceProfileLibV4, line 34
-static String deviceProfileLibStamp() { '2026/08/05 11:12 PM' } // library marker kkossev.deviceProfileLibV4, line 35
-import groovy.json.* // library marker kkossev.deviceProfileLibV4, line 36
-import groovy.transform.Field // library marker kkossev.deviceProfileLibV4, line 37
-import hubitat.zigbee.clusters.iaszone.ZoneStatus // library marker kkossev.deviceProfileLibV4, line 38
-import hubitat.zigbee.zcl.DataType // library marker kkossev.deviceProfileLibV4, line 39
-import java.util.concurrent.ConcurrentHashMap // library marker kkossev.deviceProfileLibV4, line 40
-
-import groovy.transform.CompileStatic // library marker kkossev.deviceProfileLibV4, line 42
-
-@Field static  Map g_deviceProfilesV4 = [:] // library marker kkossev.deviceProfileLibV4, line 44
-@Field static  boolean g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 45
-@Field static  boolean g_profilesLoaded = false // library marker kkossev.deviceProfileLibV4, line 46
-@Field static  Map g_deviceFingerprintsV4 = [:] // library marker kkossev.deviceProfileLibV4, line 47
-@Field static  Map g_currentProfilesV4 = [:]            // Key: device?.deviceNetworkId, Value: complete profile data // library marker kkossev.deviceProfileLibV4, line 48
-@Field static  Map g_customProfilesV4 = [:]             // Key: device?.deviceNetworkId, Value: custom profiles for THIS device only // library marker kkossev.deviceProfileLibV4, line 49
-@Field static  long g_loadProfilesCooldownUntil = 0L // library marker kkossev.deviceProfileLibV4, line 50
-@Field static  int LOAD_PROFILES_COOLDOWN_MS = 30000  // 30 seconds cooldown to prevent multiple profile loading within short time // library marker kkossev.deviceProfileLibV4, line 51
-
-
-metadata { // library marker kkossev.deviceProfileLibV4, line 54
-    // no capabilities // library marker kkossev.deviceProfileLibV4, line 55
-    attribute 'customJSON', 'string'        // Custom JSON profile filename (if loaded) // library marker kkossev.deviceProfileLibV4, line 56
-    /* // library marker kkossev.deviceProfileLibV4, line 57
-    // copy the following commands to the main driver, if needed // library marker kkossev.deviceProfileLibV4, line 58
-    command 'sendCommand', [ // library marker kkossev.deviceProfileLibV4, line 59
-        [name:'command', type: 'STRING', description: '▶️ Run one of the commands supported by this device profile • Leave empty to list the valid names in the log', constraints: ['STRING']], // library marker kkossev.deviceProfileLibV4, line 60
-        [name:'val',     type: 'STRING', description: 'Optional value, needed only by some commands', constraints: ['STRING']] // library marker kkossev.deviceProfileLibV4, line 61
-    ] // library marker kkossev.deviceProfileLibV4, line 62
-    command 'setPar', [ // library marker kkossev.deviceProfileLibV4, line 63
-            [name:'par', type: 'STRING', description: '🎛️ Set a device profile preference and write it to the device • Leave empty to list the valid parameter names in the log', constraints: ['STRING']], // library marker kkossev.deviceProfileLibV4, line 64
-            [name:'val', type: 'STRING', description: 'Leave empty to see the allowed range or values for that parameter', constraints: ['STRING']] // library marker kkossev.deviceProfileLibV4, line 65
-    ] // library marker kkossev.deviceProfileLibV4, line 66
-    */ // library marker kkossev.deviceProfileLibV4, line 67
-
-    preferences { // library marker kkossev.deviceProfileLibV4, line 69
-        if (device) { // library marker kkossev.deviceProfileLibV4, line 70
-            // itterate over DEVICE.preferences map and inputIt all // library marker kkossev.deviceProfileLibV4, line 71
-            if (DEVICE != null && DEVICE?.preferences != null && DEVICE?.preferences != [:] && DEVICE?.device?.isDepricated != true) { // library marker kkossev.deviceProfileLibV4, line 72
-                (DEVICE?.preferences).each { key, value -> // library marker kkossev.deviceProfileLibV4, line 73
-                    Map inputMap = inputIt(key) // library marker kkossev.deviceProfileLibV4, line 74
-                    if (inputMap != null && inputMap != [:]) { // library marker kkossev.deviceProfileLibV4, line 75
-                        input inputMap // library marker kkossev.deviceProfileLibV4, line 76
-                    } // library marker kkossev.deviceProfileLibV4, line 77
-                } // library marker kkossev.deviceProfileLibV4, line 78
-            } // library marker kkossev.deviceProfileLibV4, line 79
-            input(name: 'forcedProfile', type: 'enum', title: '<b>⚠️ Device Profile</b>', description: 'Which set of datapoints, attributes and preferences this driver uses for your device. Matched automatically from the model and manufacturer when the device is paired.<br>Change it manually only if your device was not recognized - the wrong profile stops it working correctly.<br>After changing the profile, pair the device again to your hub, without deleting it! Otherwise the new configuration will never reach a battery-powered "sleepy" device.',  options: getDeviceProfilesMap()) // library marker kkossev.deviceProfileLibV4, line 80
-            // Note: Custom JSON profiles are now managed via loadCustomProfiles() command, not preferences // library marker kkossev.deviceProfileLibV4, line 81
-        } // library marker kkossev.deviceProfileLibV4, line 82
-    } // library marker kkossev.deviceProfileLibV4, line 83
-
-} // library marker kkossev.deviceProfileLibV4, line 85
-
-private boolean is2in1() { return getDeviceProfile().startsWith('TS0601_2IN1')  }   // patch! // library marker kkossev.deviceProfileLibV4, line 87
-
-public String  getDeviceProfile()       { state?.deviceProfile ?: 'UNKNOWN' } // library marker kkossev.deviceProfileLibV4, line 89
-public Map     getDEVICE()              {  // library marker kkossev.deviceProfileLibV4, line 90
-    // Use V4 approach only. Backward compatibility with V3 is dropped // library marker kkossev.deviceProfileLibV4, line 91
-    if (this.hasProperty('g_currentProfilesV4')) { // library marker kkossev.deviceProfileLibV4, line 92
-        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 93
-        return getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 94
-    }  // library marker kkossev.deviceProfileLibV4, line 95
-    return [:] // library marker kkossev.deviceProfileLibV4, line 96
-} // library marker kkossev.deviceProfileLibV4, line 97
-
-// ---- V4 Profile Management Methods ---- // library marker kkossev.deviceProfileLibV4, line 99
-
-/** // library marker kkossev.deviceProfileLibV4, line 101
- * Gets the current device's profile data from g_currentProfilesV4 map // library marker kkossev.deviceProfileLibV4, line 102
- * Falls back to g_deviceProfilesV4 if g_currentProfilesV4 entry doesn't exist // library marker kkossev.deviceProfileLibV4, line 103
- * @return Map containing the device profile data // library marker kkossev.deviceProfileLibV4, line 104
- */ // library marker kkossev.deviceProfileLibV4, line 105
-private Map getCurrentDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 106
-    if (!this.hasProperty('g_currentProfilesV4') || g_currentProfilesV4 == null) {  // library marker kkossev.deviceProfileLibV4, line 107
-        return [:]  // NO fallback to V3 method // library marker kkossev.deviceProfileLibV4, line 108
-    } // library marker kkossev.deviceProfileLibV4, line 109
-
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 111
-    Map currentProfile = g_currentProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 112
-
-    if (currentProfile != null && currentProfile != [:]) { // library marker kkossev.deviceProfileLibV4, line 114
-        return currentProfile // library marker kkossev.deviceProfileLibV4, line 115
-    } else { // library marker kkossev.deviceProfileLibV4, line 116
-        // Profile not loaded yet, use V3 fallback // library marker kkossev.deviceProfileLibV4, line 117
-        return [:] // library marker kkossev.deviceProfileLibV4, line 118
-    } // library marker kkossev.deviceProfileLibV4, line 119
-} // library marker kkossev.deviceProfileLibV4, line 120
-
-/** // library marker kkossev.deviceProfileLibV4, line 122
- * Ensures the current device's profile is loaded in g_currentProfilesV4 // library marker kkossev.deviceProfileLibV4, line 123
- * Should be called before accessing device-specific profile data // library marker kkossev.deviceProfileLibV4, line 124
- */ // library marker kkossev.deviceProfileLibV4, line 125
-private void ensureCurrentProfileLoaded() { // library marker kkossev.deviceProfileLibV4, line 126
-    if (!this.hasProperty('g_currentProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 127
-        return  // V4 not available, stick with V3 // library marker kkossev.deviceProfileLibV4, line 128
-    } // library marker kkossev.deviceProfileLibV4, line 129
-    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 130
-        logTrace "ensureCurrentProfileLoaded: in cooldown period, skipping profile load" // library marker kkossev.deviceProfileLibV4, line 131
-        return // library marker kkossev.deviceProfileLibV4, line 132
-    } // library marker kkossev.deviceProfileLibV4, line 133
-
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 135
-    if (!g_currentProfilesV4 || !g_currentProfilesV4.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 136
-        populateCurrentProfile(dni) // library marker kkossev.deviceProfileLibV4, line 137
-    } // library marker kkossev.deviceProfileLibV4, line 138
-} // library marker kkossev.deviceProfileLibV4, line 139
-
-/** // library marker kkossev.deviceProfileLibV4, line 141
- * Returns the appropriate profiles map for this device // library marker kkossev.deviceProfileLibV4, line 142
- * Uses custom profiles if loaded for this device, otherwise standard profiles // library marker kkossev.deviceProfileLibV4, line 143
- * @return Map of device profiles (either custom or standard) // library marker kkossev.deviceProfileLibV4, line 144
- */ // library marker kkossev.deviceProfileLibV4, line 145
-private Map getDeviceProfilesSource() { // library marker kkossev.deviceProfileLibV4, line 146
-    if (!this.hasProperty('g_customProfilesV4')) { // library marker kkossev.deviceProfileLibV4, line 147
-        return g_deviceProfilesV4  // Fallback if custom profiles not available // library marker kkossev.deviceProfileLibV4, line 148
-    } // library marker kkossev.deviceProfileLibV4, line 149
-
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 151
-
-    // If this device has custom profiles loaded, use them // library marker kkossev.deviceProfileLibV4, line 153
-    if (g_customProfilesV4?.containsKey(dni) && g_customProfilesV4[dni] != null) { // library marker kkossev.deviceProfileLibV4, line 154
-        logDebug "getDeviceProfilesSource: using CUSTOM profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 155
-        return g_customProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 156
-    } // library marker kkossev.deviceProfileLibV4, line 157
-
-    // Otherwise use standard shared profiles // library marker kkossev.deviceProfileLibV4, line 159
-    logTrace "getDeviceProfilesSource: using STANDARD profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 160
-    return g_deviceProfilesV4 // library marker kkossev.deviceProfileLibV4, line 161
-} // library marker kkossev.deviceProfileLibV4, line 162
-
-/** // library marker kkossev.deviceProfileLibV4, line 164
- * Loads custom profiles from a specific JSON file for a specific device // library marker kkossev.deviceProfileLibV4, line 165
- * @param dni Device Network ID // library marker kkossev.deviceProfileLibV4, line 166
- * @param filename Custom JSON filename // library marker kkossev.deviceProfileLibV4, line 167
- * @return true if loaded successfully, false otherwise // library marker kkossev.deviceProfileLibV4, line 168
- */ // library marker kkossev.deviceProfileLibV4, line 169
-private boolean loadCustomProfilesForDevice(String dni, String filename) { // library marker kkossev.deviceProfileLibV4, line 170
-    logDebug "loadCustomProfilesForDevice: loading ${filename} for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 171
-
-    try { // library marker kkossev.deviceProfileLibV4, line 173
-        // Read custom JSON file // library marker kkossev.deviceProfileLibV4, line 174
-        def data = readFile(filename) // library marker kkossev.deviceProfileLibV4, line 175
-        if (data == null) { // library marker kkossev.deviceProfileLibV4, line 176
-            logWarn "loadCustomProfilesForDevice: failed to read ${filename}" // library marker kkossev.deviceProfileLibV4, line 177
-            return false // library marker kkossev.deviceProfileLibV4, line 178
-        } // library marker kkossev.deviceProfileLibV4, line 179
-
-        // Parse JSON // library marker kkossev.deviceProfileLibV4, line 181
-        def jsonSlurper = new JsonSlurper() // library marker kkossev.deviceProfileLibV4, line 182
-        def parsed = jsonSlurper.parseText("${data}") // library marker kkossev.deviceProfileLibV4, line 183
-
-        def customProfiles = parsed?.deviceProfiles // library marker kkossev.deviceProfileLibV4, line 185
-        if (!(customProfiles instanceof Map) || customProfiles.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 186
-            logWarn "loadCustomProfilesForDevice: no deviceProfiles found in ${filename}" // library marker kkossev.deviceProfileLibV4, line 187
-            return false // library marker kkossev.deviceProfileLibV4, line 188
-        } // library marker kkossev.deviceProfileLibV4, line 189
-
-        // Store in g_customProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 191
-        if (g_customProfilesV4 == null) { g_customProfilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 192
-        g_customProfilesV4[dni] = customProfiles // library marker kkossev.deviceProfileLibV4, line 193
-
-        // Also store metadata in state // library marker kkossev.deviceProfileLibV4, line 195
-        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 196
-        state.profilesV4['lastJSONSource'] = 'custom' // library marker kkossev.deviceProfileLibV4, line 197
-        state.profilesV4['customJSONFilename'] = filename // library marker kkossev.deviceProfileLibV4, line 198
-        state.profilesV4['customVersion'] = parsed?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 199
-        state.profilesV4['customTimestamp'] = parsed?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 200
-        state.profilesV4['customProfileCount'] = customProfiles.size() // library marker kkossev.deviceProfileLibV4, line 201
-
-        // Send deviceProfileFile attribute event // library marker kkossev.deviceProfileLibV4, line 203
-        sendEvent(name: 'deviceProfileFile', value: filename, descriptionText: "Custom profile loaded from ${filename}", type: 'digital') // library marker kkossev.deviceProfileLibV4, line 204
-
-        logInfo "loadCustomProfilesForDevice: loaded ${customProfiles.size()} custom profiles from ${filename} (version: ${parsed?.version}, timestamp: ${parsed?.timestamp})" // library marker kkossev.deviceProfileLibV4, line 206
-        return true // library marker kkossev.deviceProfileLibV4, line 207
-
-    } catch (Exception e) { // library marker kkossev.deviceProfileLibV4, line 209
-        logError "loadCustomProfilesForDevice: exception loading ${filename}: ${e.message}" // library marker kkossev.deviceProfileLibV4, line 210
-        return false // library marker kkossev.deviceProfileLibV4, line 211
-    } // library marker kkossev.deviceProfileLibV4, line 212
-} // library marker kkossev.deviceProfileLibV4, line 213
-
-/** // library marker kkossev.deviceProfileLibV4, line 215
- * Populates g_currentProfilesV4 entry for the specified device // library marker kkossev.deviceProfileLibV4, line 216
- * Extracts complete profile data from g_deviceProfilesV4 (excluding fingerprints) // library marker kkossev.deviceProfileLibV4, line 217
- * @param dni Device Network ID to use as key // library marker kkossev.deviceProfileLibV4, line 218
- */ // library marker kkossev.deviceProfileLibV4, line 219
-private void populateCurrentProfile(String dni) { // library marker kkossev.deviceProfileLibV4, line 220
-    logDebug "populateCurrentProfile: populating profile for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 221
-    if (!this.hasProperty('g_currentProfilesV4') || !this.hasProperty('g_deviceProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 222
-        return // library marker kkossev.deviceProfileLibV4, line 223
-    } // library marker kkossev.deviceProfileLibV4, line 224
-
-    String profileName = getDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 226
-    if (!profileName || profileName == 'UNKNOWN') { // library marker kkossev.deviceProfileLibV4, line 227
-        logWarn "populateCurrentProfile: cannot populate profile for ${dni} - profile name is ${profileName}" // library marker kkossev.deviceProfileLibV4, line 228
-        return // library marker kkossev.deviceProfileLibV4, line 229
-    } // library marker kkossev.deviceProfileLibV4, line 230
-    logDebug "ensuring profiles loaded for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 231
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 232
-
-    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 234
-    String source = (this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) ? "CUSTOM" : "STANDARD" // library marker kkossev.deviceProfileLibV4, line 235
-
-    logDebug "populateCurrentProfile: using ${source} profiles source" // library marker kkossev.deviceProfileLibV4, line 237
-    logDebug "populateCurrentProfile: profiles map has ${profiles?.size() ?: 0} entries: ${profiles?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 238
-
-    if (profiles == null || profiles.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 240
-        logWarn "populateCurrentProfile: cannot populate profile for ${dni} - profiles source is null or empty" // library marker kkossev.deviceProfileLibV4, line 241
-        return // library marker kkossev.deviceProfileLibV4, line 242
-    } // library marker kkossev.deviceProfileLibV4, line 243
-
-    Map sourceProfile = profiles[profileName] // library marker kkossev.deviceProfileLibV4, line 245
-    logDebug "populateCurrentProfile: looking for profile '${profileName}' in ${source} profiles" // library marker kkossev.deviceProfileLibV4, line 246
-    logDebug "populateCurrentProfile: sourceProfile is ${sourceProfile == null ? 'NULL' : 'FOUND with ' + sourceProfile.keySet().size() + ' keys'}" // library marker kkossev.deviceProfileLibV4, line 247
-
-    if (sourceProfile) { // library marker kkossev.deviceProfileLibV4, line 249
-        // Clone the profile data and remove fingerprints (already in g_deviceFingerprintsV4) // library marker kkossev.deviceProfileLibV4, line 250
-        Map profileData = sourceProfile.clone() // library marker kkossev.deviceProfileLibV4, line 251
-        logDebug "populateCurrentProfile: cloned profile has ${profileData?.keySet()?.size() ?: 0} keys: ${profileData?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 252
-        profileData?.remove('fingerprints') // library marker kkossev.deviceProfileLibV4, line 253
-        if (g_currentProfilesV4 == null) { g_currentProfilesV4 = [:] }   // initialize if null // library marker kkossev.deviceProfileLibV4, line 254
-        g_currentProfilesV4[dni] = profileData // library marker kkossev.deviceProfileLibV4, line 255
-        logDebug "populateCurrentProfile: stored profile in g_currentProfilesV4[${dni}]" // library marker kkossev.deviceProfileLibV4, line 256
-
-        sendInfoEvent "Successfully loaded profile '${profileName}' from ${source} profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 258
-
-        // Clear any stale WARNING attribute since we successfully loaded the profile // library marker kkossev.deviceProfileLibV4, line 260
-        device.deleteCurrentState('WARNING') // library marker kkossev.deviceProfileLibV4, line 261
-    } else { // library marker kkossev.deviceProfileLibV4, line 262
-        logWarn "populateCurrentProfile: profile '${profileName}' not found in ${source} profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 263
-        logWarn "populateCurrentProfile: available profiles: ${profiles?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 264
-    } // library marker kkossev.deviceProfileLibV4, line 265
-} // library marker kkossev.deviceProfileLibV4, line 266
-
-/** // library marker kkossev.deviceProfileLibV4, line 268
- * Disposes of V3 profile data to free memory once all devices have their profiles loaded // library marker kkossev.deviceProfileLibV4, line 269
- * Should only be called when it's safe to remove V3 data // library marker kkossev.deviceProfileLibV4, line 270
- */ // library marker kkossev.deviceProfileLibV4, line 271
-void disposeV3ProfilesIfReady() { // library marker kkossev.deviceProfileLibV4, line 272
-    if (!this.hasProperty('g_currentProfilesV4') || !this.hasProperty('g_deviceProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 273
-        return // library marker kkossev.deviceProfileLibV4, line 274
-    } // library marker kkossev.deviceProfileLibV4, line 275
-
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 277
-    if (g_currentProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 278
-        // This device has its profile loaded, it's safe to dispose V3 for this device // library marker kkossev.deviceProfileLibV4, line 279
-        logDebug "disposeV3ProfilesIfReady: device ${dni} has current profile loaded - V3 can be disposed" // library marker kkossev.deviceProfileLibV4, line 280
-        // Note: In a production environment, you might want more sophisticated logic // library marker kkossev.deviceProfileLibV4, line 281
-        // to check if ALL active devices have their profiles loaded before disposing V3 // library marker kkossev.deviceProfileLibV4, line 282
-    } else { // library marker kkossev.deviceProfileLibV4, line 283
-        logDebug "disposeV3ProfilesIfReady: device ${dni} does not have current profile loaded - keeping V3" // library marker kkossev.deviceProfileLibV4, line 284
-    } // library marker kkossev.deviceProfileLibV4, line 285
-} // library marker kkossev.deviceProfileLibV4, line 286
-
-/** // library marker kkossev.deviceProfileLibV4, line 288
- * Forces disposal of V4 profiles to free memory // library marker kkossev.deviceProfileLibV4, line 289
- * Use with caution - only when you're sure all needed profiles are in g_currentProfilesV4 // library marker kkossev.deviceProfileLibV4, line 290
- */ // library marker kkossev.deviceProfileLibV4, line 291
-void forceDisposeV4Profiles() { // library marker kkossev.deviceProfileLibV4, line 292
-    if (!this.hasProperty('g_deviceProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 293
-        return // library marker kkossev.deviceProfileLibV4, line 294
-    } // library marker kkossev.deviceProfileLibV4, line 295
-
-    int sizeBefore = g_deviceProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 297
-    g_deviceProfilesV4 = null // library marker kkossev.deviceProfileLibV4, line 298
-    if (this.hasProperty('g_profilesLoaded')) { g_profilesLoaded = false } // library marker kkossev.deviceProfileLibV4, line 299
-    logInfo "forceDisposeV4Profiles: disposed ${sizeBefore} V4 profiles to free memory" // library marker kkossev.deviceProfileLibV4, line 300
-} // library marker kkossev.deviceProfileLibV4, line 301
-
-public Set     getDeviceProfiles()      { g_deviceProfilesV4 != null ? g_deviceProfilesV4?.keySet() : [] } // library marker kkossev.deviceProfileLibV4, line 303
-
-// TODO - check why it returns list instead of set or map ??? TODO // library marker kkossev.deviceProfileLibV4, line 305
-public List<String> getDeviceProfilesMap()   { // library marker kkossev.deviceProfileLibV4, line 306
-    // if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 307
-    // better don't ... // library marker kkossev.deviceProfileLibV4, line 308
-    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 309
-    if (profiles == null || profiles.isEmpty()) { return [] } // library marker kkossev.deviceProfileLibV4, line 310
-    List<String> activeProfiles = [] // library marker kkossev.deviceProfileLibV4, line 311
-    profiles.each { profileName, profileMap -> // library marker kkossev.deviceProfileLibV4, line 312
-        if ((profileMap.device?.isDepricated ?: false) != true) { // library marker kkossev.deviceProfileLibV4, line 313
-            activeProfiles.add(profileMap.description ?: '---') // library marker kkossev.deviceProfileLibV4, line 314
-        } // library marker kkossev.deviceProfileLibV4, line 315
-    } // library marker kkossev.deviceProfileLibV4, line 316
-    return activeProfiles // library marker kkossev.deviceProfileLibV4, line 317
-} // library marker kkossev.deviceProfileLibV4, line 318
-
-// ---------------------------------- g_deviceProfilesV4 helper functions -------------------------------------------- // library marker kkossev.deviceProfileLibV4, line 320
-
-/** // library marker kkossev.deviceProfileLibV4, line 322
- * Returns the device fingerprints map // library marker kkossev.deviceProfileLibV4, line 323
- * @return The g_deviceFingerprintsV4 map containing description and fingerprints for each profile // library marker kkossev.deviceProfileLibV4, line 324
- */ // library marker kkossev.deviceProfileLibV4, line 325
-public Map getDeviceFingerprintsV4() { // library marker kkossev.deviceProfileLibV4, line 326
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 327
-    return this.hasProperty('g_deviceFingerprintsV4') ? g_deviceFingerprintsV4 : [:] // library marker kkossev.deviceProfileLibV4, line 328
-} // library marker kkossev.deviceProfileLibV4, line 329
-
-/** // library marker kkossev.deviceProfileLibV4, line 331
- * Returns the profile key for a given profile description. // library marker kkossev.deviceProfileLibV4, line 332
- * @param valueStr The profile description to search for. // library marker kkossev.deviceProfileLibV4, line 333
- * @return The profile key if found, otherwise null. // library marker kkossev.deviceProfileLibV4, line 334
- */ // library marker kkossev.deviceProfileLibV4, line 335
-public String getProfileKey(final String valueStr) { // library marker kkossev.deviceProfileLibV4, line 336
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 337
-    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 338
-    if (profiles != null) { return profiles.find { _, profileMap -> profileMap.description == valueStr }?.key } // library marker kkossev.deviceProfileLibV4, line 339
-    else { return null } // library marker kkossev.deviceProfileLibV4, line 340
-} // library marker kkossev.deviceProfileLibV4, line 341
-
-/** // library marker kkossev.deviceProfileLibV4, line 343
- * Finds the preferences map for the given parameter. // library marker kkossev.deviceProfileLibV4, line 344
- * @param param The parameter to find the preferences map for. // library marker kkossev.deviceProfileLibV4, line 345
- * @param debug Whether or not to output debug logs. // library marker kkossev.deviceProfileLibV4, line 346
- * @return returns either tuyaDPs or attributes map, depending on where the preference (param) is found // library marker kkossev.deviceProfileLibV4, line 347
- * @return empty map [:] if param is not defined for this device. // library marker kkossev.deviceProfileLibV4, line 348
- */ // library marker kkossev.deviceProfileLibV4, line 349
-private Map getPreferencesMapByName(final String param, boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 350
-    Map foundMap = [:] // library marker kkossev.deviceProfileLibV4, line 351
-    if (!(param in DEVICE?.preferences)) { if (debug) { log.warn "getPreferencesMapByName: preference ${param} not defined for this device!" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 352
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 353
-    def preference // library marker kkossev.deviceProfileLibV4, line 354
-    try { // library marker kkossev.deviceProfileLibV4, line 355
-        preference = DEVICE?.preferences["$param"] // library marker kkossev.deviceProfileLibV4, line 356
-        if (debug) { log.debug "getPreferencesMapByName: preference ${param} found. value is ${preference}" } // library marker kkossev.deviceProfileLibV4, line 357
-        if (preference in [true, false]) { // library marker kkossev.deviceProfileLibV4, line 358
-            // find the preference in the tuyaDPs map // library marker kkossev.deviceProfileLibV4, line 359
-            logDebug "getPreferencesMapByName: preference ${param} is boolean" // library marker kkossev.deviceProfileLibV4, line 360
-            return [:]     // no maps for predefined preferences ! // library marker kkossev.deviceProfileLibV4, line 361
-        } // library marker kkossev.deviceProfileLibV4, line 362
-        if (safeToInt(preference, -1) > 0) {             //if (preference instanceof Number) { // library marker kkossev.deviceProfileLibV4, line 363
-            int dp = safeToInt(preference) // library marker kkossev.deviceProfileLibV4, line 364
-            //if (debug) log.trace "getPreferencesMapByName: param ${param} preference ${preference} is number (${dp})" // library marker kkossev.deviceProfileLibV4, line 365
-            foundMap = DEVICE?.tuyaDPs.find { it.dp == dp } // library marker kkossev.deviceProfileLibV4, line 366
-        } // library marker kkossev.deviceProfileLibV4, line 367
-        else { // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 368
-            //if (debug) { log.trace "${DEVICE?.attributes}" } // library marker kkossev.deviceProfileLibV4, line 369
-            foundMap = DEVICE?.attributes.find { it.at == preference } // library marker kkossev.deviceProfileLibV4, line 370
-        } // library marker kkossev.deviceProfileLibV4, line 371
-    // TODO - could be also 'true' or 'false' ... // library marker kkossev.deviceProfileLibV4, line 372
-    } catch (e) { // library marker kkossev.deviceProfileLibV4, line 373
-        if (debug) { log.warn "getPreferencesMapByName: exception ${e} caught when getting preference ${param} !" } // library marker kkossev.deviceProfileLibV4, line 374
-        return [:] // library marker kkossev.deviceProfileLibV4, line 375
-    } // library marker kkossev.deviceProfileLibV4, line 376
-    if (debug) { log.debug "getPreferencesMapByName: foundMap = ${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 377
-    return foundMap // library marker kkossev.deviceProfileLibV4, line 378
-} // library marker kkossev.deviceProfileLibV4, line 379
-
-public Map getAttributesMap(String attribName, boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 381
-    Map foundMap = [:] // library marker kkossev.deviceProfileLibV4, line 382
-    List<Map> searchMapList = [] // library marker kkossev.deviceProfileLibV4, line 383
-    if (debug) { logDebug "getAttributesMap: searching for attribute ${attribName} in tuyaDPs" } // library marker kkossev.deviceProfileLibV4, line 384
-    if (DEVICE?.tuyaDPs != null && DEVICE?.tuyaDPs != [:]) { // library marker kkossev.deviceProfileLibV4, line 385
-        searchMapList =  DEVICE?.tuyaDPs // library marker kkossev.deviceProfileLibV4, line 386
-        foundMap = searchMapList.find { it.name == attribName } // library marker kkossev.deviceProfileLibV4, line 387
-        if (foundMap != null) { // library marker kkossev.deviceProfileLibV4, line 388
-            if (debug) { logDebug "getAttributesMap: foundMap = ${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 389
-            return foundMap // library marker kkossev.deviceProfileLibV4, line 390
-        } // library marker kkossev.deviceProfileLibV4, line 391
-    } // library marker kkossev.deviceProfileLibV4, line 392
-    if (debug) { logDebug "getAttributesMap: searching for attribute ${attribName} in attributes" } // library marker kkossev.deviceProfileLibV4, line 393
-    if (DEVICE?.attributes != null && DEVICE?.attributes != [:]) { // library marker kkossev.deviceProfileLibV4, line 394
-        searchMapList  =  DEVICE?.attributes // library marker kkossev.deviceProfileLibV4, line 395
-        foundMap = searchMapList.find { it.name == attribName } // library marker kkossev.deviceProfileLibV4, line 396
-        if (foundMap != null) { // library marker kkossev.deviceProfileLibV4, line 397
-            if (debug) { logDebug "getAttributesMap: foundMap = ${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 398
-            return foundMap // library marker kkossev.deviceProfileLibV4, line 399
-        } // library marker kkossev.deviceProfileLibV4, line 400
-    } // library marker kkossev.deviceProfileLibV4, line 401
-    if (debug) { logDebug "getAttributesMap: attribute ${attribName} not found in tuyaDPs or attributes map! foundMap=${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 402
-    return [:] // library marker kkossev.deviceProfileLibV4, line 403
-} // library marker kkossev.deviceProfileLibV4, line 404
-
-/** // library marker kkossev.deviceProfileLibV4, line 406
- * Resets the device preferences to their default values. // library marker kkossev.deviceProfileLibV4, line 407
- * @param debug A boolean indicating whether to output debug information. // library marker kkossev.deviceProfileLibV4, line 408
- */ // library marker kkossev.deviceProfileLibV4, line 409
-public void resetPreferencesToDefaults(boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 410
-    logDebug "resetPreferencesToDefaults: DEVICE=${DEVICE?.description} preferences=${DEVICE?.preferences}" // library marker kkossev.deviceProfileLibV4, line 411
-    if (DEVICE == null || DEVICE?.preferences == null || DEVICE?.preferences == [:]) { logDebug 'Preferences not found!' ; return } // library marker kkossev.deviceProfileLibV4, line 412
-    Map preferences = DEVICE?.preferences ?: [:] // library marker kkossev.deviceProfileLibV4, line 413
-    if (preferences == null || preferences == [:]) { logDebug 'Preferences not found!' ; return } // library marker kkossev.deviceProfileLibV4, line 414
-    Map parMap = [:] // library marker kkossev.deviceProfileLibV4, line 415
-    preferences.each { parName, mapValue -> // library marker kkossev.deviceProfileLibV4, line 416
-        //if (debug) { log.trace "$parName $mapValue" } // library marker kkossev.deviceProfileLibV4, line 417
-        if ((mapValue in [true, false]) || (mapValue in ['true', 'false'])) { // library marker kkossev.deviceProfileLibV4, line 418
-            logDebug "Preference ${parName} is predefined -> (${mapValue})"     // what was the idea here? // library marker kkossev.deviceProfileLibV4, line 419
-            return // continue // library marker kkossev.deviceProfileLibV4, line 420
-        } // library marker kkossev.deviceProfileLibV4, line 421
-        parMap = getPreferencesMapByName(parName, false)    // the individual preference map // library marker kkossev.deviceProfileLibV4, line 422
-        if (parMap == null || parMap?.isEmpty()) { logDebug "Preference ${parName} not found in tuyaDPs or attributes map!";  return }    // continue // library marker kkossev.deviceProfileLibV4, line 423
-        // at:'0x0406:0x0020', name:'fadingTime', type:'enum', dt: '0x21', rw: 'rw', min:15, max:999, defVal:'30', scale:1, unit:'seconds', map:[15:'15 seconds', 30:'30 seconds', 60:'60 seconds', 120:'120 seconds', 300:'300 seconds'], title:'<b>Fading Time</b>',   description:'Radar fading time in seconds</i>'], // library marker kkossev.deviceProfileLibV4, line 424
-        if (parMap?.defVal == null) { logDebug "no default value for preference ${parName} !" ; return }     // continue // library marker kkossev.deviceProfileLibV4, line 425
-        if (debug) { log.info "setting par ${parMap.name} defVal = ${parMap.defVal} (type:${parMap.type})" } // library marker kkossev.deviceProfileLibV4, line 426
-        String str = parMap.name // library marker kkossev.deviceProfileLibV4, line 427
-        device.updateSetting("$str", [value:parMap.defVal as String, type:parMap.type]) // library marker kkossev.deviceProfileLibV4, line 428
-    } // library marker kkossev.deviceProfileLibV4, line 429
-    logInfo 'Preferences reset to default values' // library marker kkossev.deviceProfileLibV4, line 430
-} // library marker kkossev.deviceProfileLibV4, line 431
-
-/** // library marker kkossev.deviceProfileLibV4, line 433
- * Returns a list of valid parameters per model based on the device preferences. // library marker kkossev.deviceProfileLibV4, line 434
- * // library marker kkossev.deviceProfileLibV4, line 435
- * @return List of valid parameters. // library marker kkossev.deviceProfileLibV4, line 436
- */ // library marker kkossev.deviceProfileLibV4, line 437
-private List<String> getValidParsPerModel() { // library marker kkossev.deviceProfileLibV4, line 438
-    List<String> validPars = [] // library marker kkossev.deviceProfileLibV4, line 439
-    if (DEVICE?.preferences != null && DEVICE?.preferences != [:]) { // library marker kkossev.deviceProfileLibV4, line 440
-        // use the preferences to validate the parameters // library marker kkossev.deviceProfileLibV4, line 441
-        validPars = DEVICE?.preferences.keySet().toList() // library marker kkossev.deviceProfileLibV4, line 442
-    } // library marker kkossev.deviceProfileLibV4, line 443
-    return validPars // library marker kkossev.deviceProfileLibV4, line 444
-} // library marker kkossev.deviceProfileLibV4, line 445
-
-/* groovylint-disable-next-line MethodReturnTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 447
-private def getScaledPreferenceValue(String preference, Map dpMap) {        // TODO - not used ??? // library marker kkossev.deviceProfileLibV4, line 448
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 449
-    def value = settings."${preference}" // library marker kkossev.deviceProfileLibV4, line 450
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 451
-    def scaledValue // library marker kkossev.deviceProfileLibV4, line 452
-    if (value == null) { // library marker kkossev.deviceProfileLibV4, line 453
-        logDebug "getScaledPreferenceValue: preference ${preference} not found!" // library marker kkossev.deviceProfileLibV4, line 454
-        return null // library marker kkossev.deviceProfileLibV4, line 455
-    } // library marker kkossev.deviceProfileLibV4, line 456
-    switch (dpMap.type) { // library marker kkossev.deviceProfileLibV4, line 457
-        case 'number' : // library marker kkossev.deviceProfileLibV4, line 458
-            scaledValue = safeToInt(value) // library marker kkossev.deviceProfileLibV4, line 459
-            break // library marker kkossev.deviceProfileLibV4, line 460
-        case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 461
-            scaledValue = safeToDouble(value) // library marker kkossev.deviceProfileLibV4, line 462
-            if (dpMap.scale != null && dpMap.scale != 1) { // library marker kkossev.deviceProfileLibV4, line 463
-                scaledValue = Math.round(scaledValue * dpMap.scale) // library marker kkossev.deviceProfileLibV4, line 464
-            } // library marker kkossev.deviceProfileLibV4, line 465
-            break // library marker kkossev.deviceProfileLibV4, line 466
-        case 'bool' : // library marker kkossev.deviceProfileLibV4, line 467
-            scaledValue = value == 'true' ? 1 : 0 // library marker kkossev.deviceProfileLibV4, line 468
-            break // library marker kkossev.deviceProfileLibV4, line 469
-        case 'enum' : // library marker kkossev.deviceProfileLibV4, line 470
-            //logWarn "getScaledPreferenceValue: <b>ENUM</b> preference ${preference} type:${dpMap.type} value = ${value} dpMap.scale=${dpMap.scale}" // library marker kkossev.deviceProfileLibV4, line 471
-            if (dpMap.map == null) { // library marker kkossev.deviceProfileLibV4, line 472
-                logDebug "getScaledPreferenceValue: preference ${preference} has no map defined!" // library marker kkossev.deviceProfileLibV4, line 473
-                return null // library marker kkossev.deviceProfileLibV4, line 474
-            } // library marker kkossev.deviceProfileLibV4, line 475
-            scaledValue = value // library marker kkossev.deviceProfileLibV4, line 476
-            if (dpMap.scale != null && safeToInt(dpMap.scale) != 1) { // library marker kkossev.deviceProfileLibV4, line 477
-                scaledValue = Math.round(safeToDouble(scaledValue ) * safeToInt(dpMap.scale)) // library marker kkossev.deviceProfileLibV4, line 478
-            } // library marker kkossev.deviceProfileLibV4, line 479
-            break // library marker kkossev.deviceProfileLibV4, line 480
-        default : // library marker kkossev.deviceProfileLibV4, line 481
-            logDebug "getScaledPreferenceValue: preference ${preference} has unsupported type ${dpMap.type}!" // library marker kkossev.deviceProfileLibV4, line 482
-            return null // library marker kkossev.deviceProfileLibV4, line 483
-    } // library marker kkossev.deviceProfileLibV4, line 484
-    //logDebug "getScaledPreferenceValue: preference ${preference} value = ${value} scaledValue = ${scaledValue} (scale=${dpMap.scale})" // library marker kkossev.deviceProfileLibV4, line 485
-    return scaledValue // library marker kkossev.deviceProfileLibV4, line 486
-} // library marker kkossev.deviceProfileLibV4, line 487
-
-// called from customUpdated() method in the custom driver // library marker kkossev.deviceProfileLibV4, line 489
-// TODO !!!!!!!!!! - refactor it !!!  IAS settings do not use Tuya DPs !!! // library marker kkossev.deviceProfileLibV4, line 490
-public void updateAllPreferences() { // library marker kkossev.deviceProfileLibV4, line 491
-    logDebug "updateAllPreferences: preferences=${DEVICE?.preferences}" // library marker kkossev.deviceProfileLibV4, line 492
-    if (DEVICE?.preferences == null || DEVICE?.preferences == [:]) { // library marker kkossev.deviceProfileLibV4, line 493
-        logDebug "updateAllPreferences: no preferences defined for device profile ${getDeviceProfile()}" // library marker kkossev.deviceProfileLibV4, line 494
-        return // library marker kkossev.deviceProfileLibV4, line 495
-    } // library marker kkossev.deviceProfileLibV4, line 496
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 497
-    def preferenceValue    // int or String for enums // library marker kkossev.deviceProfileLibV4, line 498
-    // itterate over the preferences map and update the device settings // library marker kkossev.deviceProfileLibV4, line 499
-    (DEVICE?.preferences).each { name, dp -> // library marker kkossev.deviceProfileLibV4, line 500
-        Map foundMap = getPreferencesMapByName(name, false) // library marker kkossev.deviceProfileLibV4, line 501
-        logDebug "updateAllPreferences: foundMap = ${foundMap}" // library marker kkossev.deviceProfileLibV4, line 502
-        if (foundMap != null && foundMap != [:]) { // library marker kkossev.deviceProfileLibV4, line 503
-            // preferenceValue = getScaledPreferenceValue(name, foundMap) // library marker kkossev.deviceProfileLibV4, line 504
-            preferenceValue = settings."${name}" // library marker kkossev.deviceProfileLibV4, line 505
-            logTrace"preferenceValue = ${preferenceValue}" // library marker kkossev.deviceProfileLibV4, line 506
-            if (foundMap.type == 'enum' && foundMap.scale != null && foundMap.scale != 1 && foundMap.scale != 0) { // library marker kkossev.deviceProfileLibV4, line 507
-                // scale the value // library marker kkossev.deviceProfileLibV4, line 508
-                preferenceValue = (safeToDouble(preferenceValue) / safeToInt(foundMap.scale)) as double // library marker kkossev.deviceProfileLibV4, line 509
-            } // library marker kkossev.deviceProfileLibV4, line 510
-            if (preferenceValue != null) { // library marker kkossev.deviceProfileLibV4, line 511
-                setPar(name, preferenceValue.toString()) // library marker kkossev.deviceProfileLibV4, line 512
-            } // library marker kkossev.deviceProfileLibV4, line 513
-            else { logDebug "updateAllPreferences: preference ${name} is not set (preferenceValue was null)" ;  return } // library marker kkossev.deviceProfileLibV4, line 514
-        } // library marker kkossev.deviceProfileLibV4, line 515
-        else { logDebug "warning: couldn't find map for preference ${name}" ; return }  // TODO - supress the warning if the preference was boolean true/false // library marker kkossev.deviceProfileLibV4, line 516
-    } // library marker kkossev.deviceProfileLibV4, line 517
-    return // library marker kkossev.deviceProfileLibV4, line 518
-} // library marker kkossev.deviceProfileLibV4, line 519
-
-/* groovylint-disable-next-line MethodReturnTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 521
-def divideBy100(int val) { return (val as int) / 100 } // library marker kkossev.deviceProfileLibV4, line 522
-int multiplyBy100(int val) { return (val as int) * 100 } // library marker kkossev.deviceProfileLibV4, line 523
-int divideBy10(int val) { // library marker kkossev.deviceProfileLibV4, line 524
-    if (val > 10) { return (val as int) / 10 } // library marker kkossev.deviceProfileLibV4, line 525
-    else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 526
-} // library marker kkossev.deviceProfileLibV4, line 527
-int multiplyBy10(int val) { return (val as int) * 10 } // library marker kkossev.deviceProfileLibV4, line 528
-int divideBy1(int val) { return (val as int) / 1 }    //tests // library marker kkossev.deviceProfileLibV4, line 529
-int signedInt(int val) { // library marker kkossev.deviceProfileLibV4, line 530
-    if (val > 127) { return (val as int) - 256 } // library marker kkossev.deviceProfileLibV4, line 531
-    else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 532
-} // library marker kkossev.deviceProfileLibV4, line 533
-int invert(int val) { // library marker kkossev.deviceProfileLibV4, line 534
-    if (settings.invertMotion == true) { return val == 0 ? 1 : 0 } // library marker kkossev.deviceProfileLibV4, line 535
-    else { return val } // library marker kkossev.deviceProfileLibV4, line 536
-} // library marker kkossev.deviceProfileLibV4, line 537
-
-// called from setPar and sendAttribite methods for non-Tuya DPs // library marker kkossev.deviceProfileLibV4, line 539
-private List<String> zclWriteAttribute(Map attributesMap, int scaledValue) { // library marker kkossev.deviceProfileLibV4, line 540
-    if (attributesMap == null || attributesMap == [:]) { logWarn "attributesMap=${attributesMap}" ; return [] } // library marker kkossev.deviceProfileLibV4, line 541
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 542
-    Map map = [:] // library marker kkossev.deviceProfileLibV4, line 543
-    // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 544
-    try { // library marker kkossev.deviceProfileLibV4, line 545
-        map['cluster'] = hubitat.helper.HexUtils.hexStringToInt((attributesMap.at).split(':')[0]) as Integer // library marker kkossev.deviceProfileLibV4, line 546
-        map['attribute'] = hubitat.helper.HexUtils.hexStringToInt((attributesMap.at).split(':')[1]) as Integer // library marker kkossev.deviceProfileLibV4, line 547
-        map['dt']  = (attributesMap.dt != null && attributesMap.dt != '') ? hubitat.helper.HexUtils.hexStringToInt(attributesMap.dt) as Integer : null // library marker kkossev.deviceProfileLibV4, line 548
-        map['mfgCode'] = attributesMap.mfgCode ? attributesMap.mfgCode as String : null // library marker kkossev.deviceProfileLibV4, line 549
-        map['ep'] = (attributesMap.ep != null && attributesMap.ep != '') ? hubitat.helper.HexUtils.hexStringToInt(attributesMap.ep) as Integer : null // library marker kkossev.deviceProfileLibV4, line 550
-    } // library marker kkossev.deviceProfileLibV4, line 551
-    catch (e) { logWarn "setPar: Exception caught while splitting cluser and attribute <b>$customSetFunction</b>(<b>$scaledValue</b>) (val=${val})) :  '${e}' " ; return [] } // library marker kkossev.deviceProfileLibV4, line 552
-    // dt (data type) is obligatory when writing to a cluster... // library marker kkossev.deviceProfileLibV4, line 553
-    if (attributesMap.rw != null && attributesMap.rw == 'rw' && map.dt == null) { // library marker kkossev.deviceProfileLibV4, line 554
-        map.dt = attributesMap.type in ['number', 'decimal'] ? DataType.INT16 : DataType.ENUM8 // library marker kkossev.deviceProfileLibV4, line 555
-        logDebug "cluster:attribute ${attributesMap.at} is read-write, but no data type (dt) is defined! Assuming 0x${zigbee.convertToHexString(map.dt, 2)}" // library marker kkossev.deviceProfileLibV4, line 556
-    } // library marker kkossev.deviceProfileLibV4, line 557
-    int tuyaDelay = DEVICE?.device?.tuyaDelay as Integer ?: 150     // library marker kkossev.deviceProfileLibV4, line 558
-    if ((map.mfgCode != null && map.mfgCode != '') || (map.ep != null && map.ep != '')) { // library marker kkossev.deviceProfileLibV4, line 559
-        Map mfgCode = map.mfgCode != null ? ['mfgCode':map.mfgCode] : [:] // library marker kkossev.deviceProfileLibV4, line 560
-        Map ep = map.ep != null ? ['destEndpoint':map.ep] : [:] // library marker kkossev.deviceProfileLibV4, line 561
-        Map mapOptions = [:] // library marker kkossev.deviceProfileLibV4, line 562
-        if (mfgCode) mapOptions.putAll(mfgCode) // library marker kkossev.deviceProfileLibV4, line 563
-        if (ep) mapOptions.putAll(ep) // library marker kkossev.deviceProfileLibV4, line 564
-        //log.trace "$mapOptions" // library marker kkossev.deviceProfileLibV4, line 565
-        // Get delay from device profile or use default // library marker kkossev.deviceProfileLibV4, line 566
-        cmds = zigbee.writeAttribute(map.cluster as int, map.attribute as int, map.dt as int, scaledValue, mapOptions, delay = tuyaDelay) // library marker kkossev.deviceProfileLibV4, line 567
-    } // library marker kkossev.deviceProfileLibV4, line 568
-    else { // library marker kkossev.deviceProfileLibV4, line 569
-        cmds = zigbee.writeAttribute(map.cluster as int, map.attribute as int, map.dt as int, scaledValue, [:], delay = tuyaDelay) // library marker kkossev.deviceProfileLibV4, line 570
-    } // library marker kkossev.deviceProfileLibV4, line 571
-    return cmds // library marker kkossev.deviceProfileLibV4, line 572
-} // library marker kkossev.deviceProfileLibV4, line 573
-
-/** // library marker kkossev.deviceProfileLibV4, line 575
- * Called from setPar() method only! // library marker kkossev.deviceProfileLibV4, line 576
- * Validates the parameter value based on the given dpMap type and scales it if needed. // library marker kkossev.deviceProfileLibV4, line 577
- * // library marker kkossev.deviceProfileLibV4, line 578
- * @param dpMap The map containing the parameter type, minimum and maximum values. // library marker kkossev.deviceProfileLibV4, line 579
- * @param val The value to be validated and scaled. // library marker kkossev.deviceProfileLibV4, line 580
- * @return The validated and scaled value if it is within the specified range, null otherwise. // library marker kkossev.deviceProfileLibV4, line 581
- */ // library marker kkossev.deviceProfileLibV4, line 582
-/* groovylint-disable-next-line MethodReturnTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 583
-private def validateAndScaleParameterValue(Map dpMap, String val) { // library marker kkossev.deviceProfileLibV4, line 584
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 585
-    def value              // validated value - integer, floar // library marker kkossev.deviceProfileLibV4, line 586
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 587
-    def scaledValue        // // library marker kkossev.deviceProfileLibV4, line 588
-    //logDebug "validateAndScaleParameterValue: dpMap=${dpMap} val=${val}" // library marker kkossev.deviceProfileLibV4, line 589
-    switch (dpMap.type) { // library marker kkossev.deviceProfileLibV4, line 590
-        case 'number' : // library marker kkossev.deviceProfileLibV4, line 591
-            // TODO - negative values ! // library marker kkossev.deviceProfileLibV4, line 592
-            // TODO - better conversion to integer! // library marker kkossev.deviceProfileLibV4, line 593
-            value = safeToInt(val, 0) // library marker kkossev.deviceProfileLibV4, line 594
-            //scaledValue = value // library marker kkossev.deviceProfileLibV4, line 595
-            // scale the value - added 10/26/2023 also for integer values ! // library marker kkossev.deviceProfileLibV4, line 596
-            if (dpMap.scale != null) { // library marker kkossev.deviceProfileLibV4, line 597
-                scaledValue = (value * dpMap.scale) as Integer // library marker kkossev.deviceProfileLibV4, line 598
-            } // library marker kkossev.deviceProfileLibV4, line 599
-            else { // library marker kkossev.deviceProfileLibV4, line 600
-                scaledValue = value // library marker kkossev.deviceProfileLibV4, line 601
-            } // library marker kkossev.deviceProfileLibV4, line 602
-            break // library marker kkossev.deviceProfileLibV4, line 603
-
-        case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 605
-            value = safeToDouble(val, 0.0) // library marker kkossev.deviceProfileLibV4, line 606
-            // scale the value // library marker kkossev.deviceProfileLibV4, line 607
-            if (dpMap.scale != null) { // library marker kkossev.deviceProfileLibV4, line 608
-                scaledValue = (value * dpMap.scale) as Integer // library marker kkossev.deviceProfileLibV4, line 609
-            } // library marker kkossev.deviceProfileLibV4, line 610
-            else { // library marker kkossev.deviceProfileLibV4, line 611
-                scaledValue = value // library marker kkossev.deviceProfileLibV4, line 612
-            } // library marker kkossev.deviceProfileLibV4, line 613
-            break // library marker kkossev.deviceProfileLibV4, line 614
-
-        case 'bool' : // library marker kkossev.deviceProfileLibV4, line 616
-            if (val == '0' || val == 'false')     { value = scaledValue = 0 } // library marker kkossev.deviceProfileLibV4, line 617
-            else if (val == '1' || val == 'true') { value = scaledValue = 1 } // library marker kkossev.deviceProfileLibV4, line 618
-            else { // library marker kkossev.deviceProfileLibV4, line 619
-                logInfo "bool parameter <b>${val}</b>. value must be one of <b>0 1 false true</b>" // library marker kkossev.deviceProfileLibV4, line 620
-                return null // library marker kkossev.deviceProfileLibV4, line 621
-            } // library marker kkossev.deviceProfileLibV4, line 622
-            break // library marker kkossev.deviceProfileLibV4, line 623
-        case 'enum' : // library marker kkossev.deviceProfileLibV4, line 624
-            // enums are always integer values // library marker kkossev.deviceProfileLibV4, line 625
-            // check if the scaling is different than 1 in dpMap // library marker kkossev.deviceProfileLibV4, line 626
-            logTrace "validateAndScaleParameterValue: enum parameter <b>${val}</b>. dpMap=${dpMap}" // library marker kkossev.deviceProfileLibV4, line 627
-            Integer scale = safeToInt(dpMap.scale) // library marker kkossev.deviceProfileLibV4, line 628
-            if (scale != null && scale != 0 && scale != 1) { // library marker kkossev.deviceProfileLibV4, line 629
-                // we have a float parameter input - convert it to int // library marker kkossev.deviceProfileLibV4, line 630
-                value = safeToDouble(val, -1.0) // library marker kkossev.deviceProfileLibV4, line 631
-                scaledValue = (value * safeToInt(dpMap.scale)) as Integer // library marker kkossev.deviceProfileLibV4, line 632
-            } // library marker kkossev.deviceProfileLibV4, line 633
-            else { // library marker kkossev.deviceProfileLibV4, line 634
-                value = scaledValue = safeToInt(val, -1) // library marker kkossev.deviceProfileLibV4, line 635
-            } // library marker kkossev.deviceProfileLibV4, line 636
-            if (scaledValue == null || scaledValue < 0) { // library marker kkossev.deviceProfileLibV4, line 637
-                // get the keys of dpMap.map as a List // library marker kkossev.deviceProfileLibV4, line 638
-                //List<String> keys = dpMap.map.keySet().toList() // library marker kkossev.deviceProfileLibV4, line 639
-                //logDebug "${device.displayName} validateAndScaleParameterValue: enum parameter <b>${val}</b>. value must be one of <b>${keys}</b>" // library marker kkossev.deviceProfileLibV4, line 640
-                // find the key for the value // library marker kkossev.deviceProfileLibV4, line 641
-                String key = dpMap.map.find { it.value == val }?.key // library marker kkossev.deviceProfileLibV4, line 642
-                logTrace "validateAndScaleParameterValue: enum parameter <b>${val}</b>. key=${key}" // library marker kkossev.deviceProfileLibV4, line 643
-                if (key == null) { // library marker kkossev.deviceProfileLibV4, line 644
-                    logInfo "invalid enum parameter <b>${val}</b>. value must be one of <b>${dpMap.map}</b>" // library marker kkossev.deviceProfileLibV4, line 645
-                    return null // library marker kkossev.deviceProfileLibV4, line 646
-                } // library marker kkossev.deviceProfileLibV4, line 647
-                value = scaledValue = key as Integer // library marker kkossev.deviceProfileLibV4, line 648
-            //return null // library marker kkossev.deviceProfileLibV4, line 649
-            } // library marker kkossev.deviceProfileLibV4, line 650
-            break // library marker kkossev.deviceProfileLibV4, line 651
-        default : // library marker kkossev.deviceProfileLibV4, line 652
-            logWarn "validateAndScaleParameterValue: unsupported dpMap type <b>${parType}</b>" // library marker kkossev.deviceProfileLibV4, line 653
-            return null // library marker kkossev.deviceProfileLibV4, line 654
-    } // library marker kkossev.deviceProfileLibV4, line 655
-    //logTrace "validateAndScaleParameterValue before checking  scaledValue=${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 656
-    // check if the value is within the specified range // library marker kkossev.deviceProfileLibV4, line 657
-    if ((dpMap.min != null && value < dpMap.min) || (dpMap.max != null && value > dpMap.max)) { // library marker kkossev.deviceProfileLibV4, line 658
-        logWarn "${device.displayName} validateAndScaleParameterValue: invalid ${dpMap.name} parameter value <b>${value}</b> (scaled ${scaledValue}). Value must be within ${dpMap.min} and ${dpMap.max}" // library marker kkossev.deviceProfileLibV4, line 659
-        return null // library marker kkossev.deviceProfileLibV4, line 660
-    } // library marker kkossev.deviceProfileLibV4, line 661
-    //logTrace "validateAndScaleParameterValue returning scaledValue=${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 662
-    return scaledValue // library marker kkossev.deviceProfileLibV4, line 663
-} // library marker kkossev.deviceProfileLibV4, line 664
-
-/** // library marker kkossev.deviceProfileLibV4, line 666
- * Sets the value of a parameter for a device. // library marker kkossev.deviceProfileLibV4, line 667
- * // library marker kkossev.deviceProfileLibV4, line 668
- * @param par The parameter name. // library marker kkossev.deviceProfileLibV4, line 669
- * @param val The parameter value. // library marker kkossev.deviceProfileLibV4, line 670
- * @return true if the parameter was successfully set, false otherwise. // library marker kkossev.deviceProfileLibV4, line 671
- */ // library marker kkossev.deviceProfileLibV4, line 672
-public boolean setPar(final String parPar=null, final String val=null ) { // library marker kkossev.deviceProfileLibV4, line 673
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 674
-    //Boolean validated = false // library marker kkossev.deviceProfileLibV4, line 675
-    logDebug "setPar(${parPar}, ${val})" // library marker kkossev.deviceProfileLibV4, line 676
-    if (DEVICE?.preferences == null || DEVICE?.preferences == [:]) { return false } // library marker kkossev.deviceProfileLibV4, line 677
-    if (parPar == null /*|| !(par in getValidParsPerModel())*/) { logInfo "setPar: 'parameter' must be one of these : ${getValidParsPerModel()}"; return false } // library marker kkossev.deviceProfileLibV4, line 678
-    String par = parPar.trim() // library marker kkossev.deviceProfileLibV4, line 679
-    Map dpMap = getPreferencesMapByName(par, false)                                   // get the map for the parameter // library marker kkossev.deviceProfileLibV4, line 680
-    if ( dpMap == null || dpMap == [:]) { logInfo "setPar: tuyaDPs map not found for parameter <b>${par}</b>"; return false } // library marker kkossev.deviceProfileLibV4, line 681
-    if (val == null) { logInfo "setPar: 'value' must be specified for parameter <b>${par}</b> in the range ${dpMap.min} to ${dpMap.max}"; return false } // library marker kkossev.deviceProfileLibV4, line 682
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 683
-    def scaledValue = validateAndScaleParameterValue(dpMap, val as String)      // convert the val to the correct type and scale it if needed // library marker kkossev.deviceProfileLibV4, line 684
-    if (scaledValue == null) { // library marker kkossev.deviceProfileLibV4, line 685
-        log.trace "$dpMap  ${dpMap.map}" // library marker kkossev.deviceProfileLibV4, line 686
-        String helpTxt = "setPar: invalid parameter ${par} value <b>${val}</b>." // library marker kkossev.deviceProfileLibV4, line 687
-        if (dpMap.min != null && dpMap.max != null) { helpTxt += " Must be in the range ${dpMap.min} to ${dpMap.max}" } // library marker kkossev.deviceProfileLibV4, line 688
-        if (dpMap.map != null) { helpTxt += " Must be one of ${dpMap.map}" } // library marker kkossev.deviceProfileLibV4, line 689
-        logInfo helpTxt // library marker kkossev.deviceProfileLibV4, line 690
-        return false // library marker kkossev.deviceProfileLibV4, line 691
-    } // library marker kkossev.deviceProfileLibV4, line 692
-
-    // if there is a dedicated set function, use it // library marker kkossev.deviceProfileLibV4, line 694
-    String capitalizedFirstChar = par[0].toUpperCase() + par[1..-1] // library marker kkossev.deviceProfileLibV4, line 695
-    String customSetFunction = "customSet${capitalizedFirstChar}" // library marker kkossev.deviceProfileLibV4, line 696
-    if (this.respondsTo(customSetFunction)) { // library marker kkossev.deviceProfileLibV4, line 697
-        logDebug "setPar: found customSetFunction=${setFunction}, scaledValue=${scaledValue}  (val=${val})" // library marker kkossev.deviceProfileLibV4, line 698
-        // execute the customSetFunction // library marker kkossev.deviceProfileLibV4, line 699
-        try { cmds = "$customSetFunction"(scaledValue) } // library marker kkossev.deviceProfileLibV4, line 700
-        catch (e) { logWarn "setPar: Exception caught while processing <b>$customSetFunction</b>(<b>$scaledValue</b>) (val=${val})) : '${e}'" ; return false } // library marker kkossev.deviceProfileLibV4, line 701
-        logDebug "customSetFunction result is ${cmds}" // library marker kkossev.deviceProfileLibV4, line 702
-        if (cmds != null && cmds != []) { // library marker kkossev.deviceProfileLibV4, line 703
-            logInfo "setPar: (1) successfluly executed setPar <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 704
-            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 705
-            return true // library marker kkossev.deviceProfileLibV4, line 706
-        } // library marker kkossev.deviceProfileLibV4, line 707
-        else { // library marker kkossev.deviceProfileLibV4, line 708
-            logWarn "setPar: customSetFunction <b>$customSetFunction</b>(<b>$scaledValue</b>) returned null or empty list" // library marker kkossev.deviceProfileLibV4, line 709
-        // continue with the default processing // library marker kkossev.deviceProfileLibV4, line 710
-        } // library marker kkossev.deviceProfileLibV4, line 711
-    } // library marker kkossev.deviceProfileLibV4, line 712
-    if (isVirtual()) { // library marker kkossev.deviceProfileLibV4, line 713
-        // set a virtual attribute // library marker kkossev.deviceProfileLibV4, line 714
-        /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 715
-        def valMiscType // library marker kkossev.deviceProfileLibV4, line 716
-        logDebug "setPar: found virtual attribute ${par} value ${val}" // library marker kkossev.deviceProfileLibV4, line 717
-        if (dpMap.type == 'enum') { // library marker kkossev.deviceProfileLibV4, line 718
-            // find the key for the value // library marker kkossev.deviceProfileLibV4, line 719
-            String key = dpMap.map.find { it.value == val }?.key // library marker kkossev.deviceProfileLibV4, line 720
-            logTrace "setPar: enum parameter <b>${val}</b>. key=${key}" // library marker kkossev.deviceProfileLibV4, line 721
-            if (key == null) { // library marker kkossev.deviceProfileLibV4, line 722
-                logInfo "setPar: invalid virtual enum parameter <b>${val}</b>. value must be one of <b>${dpMap.map}</b>" // library marker kkossev.deviceProfileLibV4, line 723
-                return false // library marker kkossev.deviceProfileLibV4, line 724
-            } // library marker kkossev.deviceProfileLibV4, line 725
-            valMiscType = dpMap.map[key as String] // library marker kkossev.deviceProfileLibV4, line 726
-            logTrace "setPar: enum parameter <b>${val}</b>. key=${key} valMiscType=${valMiscType} dpMap.map=${dpMap.map}" // library marker kkossev.deviceProfileLibV4, line 727
-            device.updateSetting("$par", [value:key as String, type:dpMap.type]) // library marker kkossev.deviceProfileLibV4, line 728
-        } // library marker kkossev.deviceProfileLibV4, line 729
-        else { // library marker kkossev.deviceProfileLibV4, line 730
-            valMiscType = val // library marker kkossev.deviceProfileLibV4, line 731
-            device.updateSetting("$par", [value:valMiscType, type:dpMap.type]) // library marker kkossev.deviceProfileLibV4, line 732
-        } // library marker kkossev.deviceProfileLibV4, line 733
-        String descriptionText = "${par} set to ${valMiscType}${dpMap.unit ?: ''} [virtual]" // library marker kkossev.deviceProfileLibV4, line 734
-        sendEvent(name:par, value:valMiscType, unit:dpMap.unit ?: '', isDigital: true) // library marker kkossev.deviceProfileLibV4, line 735
-        logInfo descriptionText // library marker kkossev.deviceProfileLibV4, line 736
-        return true // library marker kkossev.deviceProfileLibV4, line 737
-    } // library marker kkossev.deviceProfileLibV4, line 738
-
-    // check whether this is a tuya DP or a cluster:attribute parameter // library marker kkossev.deviceProfileLibV4, line 740
-    boolean isTuyaDP // library marker kkossev.deviceProfileLibV4, line 741
-
-    /* groovylint-disable-next-line Instanceof */ // library marker kkossev.deviceProfileLibV4, line 743
-    try { isTuyaDP = dpMap.dp instanceof Number } // library marker kkossev.deviceProfileLibV4, line 744
-    catch (e) { logWarn"setPar: (1) exception ${e} caught while checking isNumber() preference ${preference}" ; isTuyaDP = false } // library marker kkossev.deviceProfileLibV4, line 745
-    if (dpMap.dp != null && isTuyaDP) { // library marker kkossev.deviceProfileLibV4, line 746
-        // Tuya DP // library marker kkossev.deviceProfileLibV4, line 747
-        cmds = sendTuyaParameter(dpMap,  par, scaledValue) // library marker kkossev.deviceProfileLibV4, line 748
-        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 749
-            logWarn "setPar: sendTuyaParameter par ${par} scaledValue ${scaledValue} returned null or empty list" // library marker kkossev.deviceProfileLibV4, line 750
-            return false // library marker kkossev.deviceProfileLibV4, line 751
-        } // library marker kkossev.deviceProfileLibV4, line 752
-        else { // library marker kkossev.deviceProfileLibV4, line 753
-            logInfo "setPar: (2) sending parameter <b>$par</b> (<b>$val</b> (scaledValue=${scaledValue}))" // library marker kkossev.deviceProfileLibV4, line 754
-            sendZigbeeCommands(cmds) // library marker kkossev.deviceProfileLibV4, line 755
-            return true // library marker kkossev.deviceProfileLibV4, line 756
-        } // library marker kkossev.deviceProfileLibV4, line 757
-    } // library marker kkossev.deviceProfileLibV4, line 758
-    else if (dpMap.at != null) { // library marker kkossev.deviceProfileLibV4, line 759
-        // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 760
-        logDebug "setPar: found at=${dpMap.at} dt=${dpMap.dt} mfgCode=${dpMap.mfgCode} scaledValue=${scaledValue}  (val=${val})" // library marker kkossev.deviceProfileLibV4, line 761
-        int signedIntScaled = convertSignedInts(scaledValue, dpMap) // library marker kkossev.deviceProfileLibV4, line 762
-        cmds = zclWriteAttribute(dpMap, signedIntScaled) // library marker kkossev.deviceProfileLibV4, line 763
-        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 764
-            logWarn "setPar: failed to write cluster:attribute ${dpMap.at} value ${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 765
-            return false // library marker kkossev.deviceProfileLibV4, line 766
-        } // library marker kkossev.deviceProfileLibV4, line 767
-    } // library marker kkossev.deviceProfileLibV4, line 768
-    else { logWarn "setPar: invalid dp or at value <b>${dpMap.dp}</b> for parameter <b>${par}</b>" ; return false } // library marker kkossev.deviceProfileLibV4, line 769
-    logInfo "setPar: (3) successfluly executed setPar <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 770
-    sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 771
-    return true // library marker kkossev.deviceProfileLibV4, line 772
-} // library marker kkossev.deviceProfileLibV4, line 773
-
-// function to send a Tuya command to data point taken from dpMap with value tuyaValue and type taken from dpMap // library marker kkossev.deviceProfileLibV4, line 775
-// TODO - reuse it !!! // library marker kkossev.deviceProfileLibV4, line 776
-/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 777
-public List<String> sendTuyaParameter( Map dpMap, String par, tuyaValue) { // library marker kkossev.deviceProfileLibV4, line 778
-    //logDebug "sendTuyaParameter: trying to send parameter ${par} value ${tuyaValue}" // library marker kkossev.deviceProfileLibV4, line 779
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 780
-    if (dpMap == null) { logWarn "sendTuyaParameter: tuyaDPs map not found for parameter <b>${par}</b>" ; return [] } // library marker kkossev.deviceProfileLibV4, line 781
-    String dp = zigbee.convertToHexString(dpMap.dp, 2) // library marker kkossev.deviceProfileLibV4, line 782
-    if (dpMap.dp <= 0 || dpMap.dp >= 256) { // library marker kkossev.deviceProfileLibV4, line 783
-        logWarn "sendTuyaParameter: invalid dp <b>${dpMap.dp}</b> for parameter <b>${par}</b>" // library marker kkossev.deviceProfileLibV4, line 784
-        return [] // library marker kkossev.deviceProfileLibV4, line 785
-    } // library marker kkossev.deviceProfileLibV4, line 786
-    String dpType // library marker kkossev.deviceProfileLibV4, line 787
-    if (dpMap.dt == null) { // library marker kkossev.deviceProfileLibV4, line 788
-        dpType = dpMap.type == 'bool' ? DP_TYPE_BOOL : dpMap.type == 'enum' ? DP_TYPE_ENUM : (dpMap.type in ['value', 'number', 'decimal']) ? DP_TYPE_VALUE : null // library marker kkossev.deviceProfileLibV4, line 789
-    } // library marker kkossev.deviceProfileLibV4, line 790
-    else { // library marker kkossev.deviceProfileLibV4, line 791
-        dpType = dpMap.dt // "01" - bool, "02" - enum, "03" - value // library marker kkossev.deviceProfileLibV4, line 792
-    } // library marker kkossev.deviceProfileLibV4, line 793
-    if (dpType == null) { // library marker kkossev.deviceProfileLibV4, line 794
-        logWarn "sendTuyaParameter: invalid dpType <b>${dpMap.type}</b> for parameter <b>${par}</b>" // library marker kkossev.deviceProfileLibV4, line 795
-        return [] // library marker kkossev.deviceProfileLibV4, line 796
-    } // library marker kkossev.deviceProfileLibV4, line 797
-    // sendTuyaCommand // library marker kkossev.deviceProfileLibV4, line 798
-    String dpValHex = dpType == DP_TYPE_VALUE ? zigbee.convertToHexString(tuyaValue as int, 8) : zigbee.convertToHexString(tuyaValue as int, 2) // library marker kkossev.deviceProfileLibV4, line 799
-    logDebug "sendTuyaParameter: sending parameter ${par} dpValHex ${dpValHex} (raw=${tuyaValue}) Tuya dp=${dp} dpType=${dpType} " // library marker kkossev.deviceProfileLibV4, line 800
-    if (dpMap.tuyaCmd != null ) { // library marker kkossev.deviceProfileLibV4, line 801
-        cmds = sendTuyaCommand( dp, dpType, dpValHex, dpMap.tuyaCmd as int) // library marker kkossev.deviceProfileLibV4, line 802
-    } // library marker kkossev.deviceProfileLibV4, line 803
-    else { // library marker kkossev.deviceProfileLibV4, line 804
-        cmds = sendTuyaCommand( dp, dpType, dpValHex) // library marker kkossev.deviceProfileLibV4, line 805
-    } // library marker kkossev.deviceProfileLibV4, line 806
-    return cmds // library marker kkossev.deviceProfileLibV4, line 807
-} // library marker kkossev.deviceProfileLibV4, line 808
-
-private int convertSignedInts(int val, Map dpMap) { // library marker kkossev.deviceProfileLibV4, line 810
-    if (dpMap.dt == '0x28') { // library marker kkossev.deviceProfileLibV4, line 811
-        if (val > 127) { return (val as int) - 256 } // library marker kkossev.deviceProfileLibV4, line 812
-        else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 813
-    } // library marker kkossev.deviceProfileLibV4, line 814
-    else if (dpMap.dt == '0x29') { // library marker kkossev.deviceProfileLibV4, line 815
-        if (val > 32767) { return (val as int) - 65536 } // library marker kkossev.deviceProfileLibV4, line 816
-        else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 817
-    } // library marker kkossev.deviceProfileLibV4, line 818
-    else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 819
-} // library marker kkossev.deviceProfileLibV4, line 820
-
-/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 822
-public boolean sendAttribute(String par=null, val=null ) { // library marker kkossev.deviceProfileLibV4, line 823
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 824
-    //Boolean validated = false // library marker kkossev.deviceProfileLibV4, line 825
-    logDebug "sendAttribute(${par}, ${val})" // library marker kkossev.deviceProfileLibV4, line 826
-    if (par == null || DEVICE?.preferences == null || DEVICE?.preferences == [:]) { logDebug 'DEVICE.preferences is empty!' ; return false } // library marker kkossev.deviceProfileLibV4, line 827
-
-    Map dpMap = getAttributesMap(par, false)                                   // get the map for the attribute // library marker kkossev.deviceProfileLibV4, line 829
-    l//log.trace "sendAttribute: dpMap=${dpMap}" // library marker kkossev.deviceProfileLibV4, line 830
-    if (dpMap == null || dpMap?.isEmpty()) { logWarn "sendAttribute: map not found for parameter <b>${par}</b>"; return false } // library marker kkossev.deviceProfileLibV4, line 831
-    if (val == null) { logWarn "sendAttribute: 'value' must be specified for parameter <b>${par}</b> in the range ${dpMap.min} to ${dpMap.max}"; return false } // library marker kkossev.deviceProfileLibV4, line 832
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 833
-    def scaledValue = validateAndScaleParameterValue(dpMap, val as String)      // convert the val to the correct type and scale it if needed // library marker kkossev.deviceProfileLibV4, line 834
-    if (scaledValue == null) { logWarn "sendAttribute: invalid parameter value <b>${val}</b>. Must be in the range ${dpMap.min} to ${dpMap.max}"; return false } // library marker kkossev.deviceProfileLibV4, line 835
-    logDebug "sendAttribute: parameter ${par} value ${val}, type ${dpMap.type} validated and scaled to ${scaledValue} type=${dpMap.type}" // library marker kkossev.deviceProfileLibV4, line 836
-    // if there is a dedicated set function, use it // library marker kkossev.deviceProfileLibV4, line 837
-    String capitalizedFirstChar = par[0].toUpperCase() + par[1..-1] // library marker kkossev.deviceProfileLibV4, line 838
-    String customSetFunction = "customSet${capitalizedFirstChar}" // library marker kkossev.deviceProfileLibV4, line 839
-    if (this.respondsTo(customSetFunction) /*&& !(customSetFunction in ["setHeatingSetpoint", "setCoolingSetpoint", "setThermostatMode"])*/) { // library marker kkossev.deviceProfileLibV4, line 840
-        logDebug "sendAttribute: found customSetFunction=${customSetFunction}, scaledValue=${scaledValue}  (val=${val})" // library marker kkossev.deviceProfileLibV4, line 841
-        // execute the customSetFunction // library marker kkossev.deviceProfileLibV4, line 842
-        try { // library marker kkossev.deviceProfileLibV4, line 843
-            cmds = "$customSetFunction"(scaledValue) // library marker kkossev.deviceProfileLibV4, line 844
-        } // library marker kkossev.deviceProfileLibV4, line 845
-        catch (e) { // library marker kkossev.deviceProfileLibV4, line 846
-            logWarn "sendAttribute: Exception '${e}'caught while processing <b>$customSetFunction</b>(<b>$scaledValue</b>) (val=${val}))" // library marker kkossev.deviceProfileLibV4, line 847
-            return false // library marker kkossev.deviceProfileLibV4, line 848
-        } // library marker kkossev.deviceProfileLibV4, line 849
-        logDebug "customSetFunction result is ${cmds}" // library marker kkossev.deviceProfileLibV4, line 850
-        if (cmds != null && cmds != []) { // library marker kkossev.deviceProfileLibV4, line 851
-            logDebug "sendAttribute: successfluly executed sendAttribute <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 852
-            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 853
-            return true // library marker kkossev.deviceProfileLibV4, line 854
-        } // library marker kkossev.deviceProfileLibV4, line 855
-        else { // library marker kkossev.deviceProfileLibV4, line 856
-            logDebug "sendAttribute: customSetFunction <b>$customSetFunction</b>(<b>$scaledValue</b>) returned null or empty list, continue with the default processing" // library marker kkossev.deviceProfileLibV4, line 857
-        // continue with the default processing // library marker kkossev.deviceProfileLibV4, line 858
-        } // library marker kkossev.deviceProfileLibV4, line 859
-    } // library marker kkossev.deviceProfileLibV4, line 860
-    else { // library marker kkossev.deviceProfileLibV4, line 861
-        logDebug "sendAttribute: SKIPPED customSetFunction ${customSetFunction}, continue with the default processing" // library marker kkossev.deviceProfileLibV4, line 862
-    } // library marker kkossev.deviceProfileLibV4, line 863
-    // check whether this is a tuya DP or a cluster:attribute parameter or a virtual device // library marker kkossev.deviceProfileLibV4, line 864
-    if (isVirtual()) { // library marker kkossev.deviceProfileLibV4, line 865
-        // send a virtual attribute // library marker kkossev.deviceProfileLibV4, line 866
-        logDebug "sendAttribute: found virtual attribute ${par} value ${val}" // library marker kkossev.deviceProfileLibV4, line 867
-        // patch !! // library marker kkossev.deviceProfileLibV4, line 868
-        if (par == 'heatingSetpoint') { // library marker kkossev.deviceProfileLibV4, line 869
-            sendHeatingSetpointEvent(val) // library marker kkossev.deviceProfileLibV4, line 870
-        } // library marker kkossev.deviceProfileLibV4, line 871
-        else { // library marker kkossev.deviceProfileLibV4, line 872
-            String descriptionText = "${par} is ${val} [virtual]" // library marker kkossev.deviceProfileLibV4, line 873
-            sendEvent(name:par, value:val, isDigital: true) // library marker kkossev.deviceProfileLibV4, line 874
-            logInfo descriptionText // library marker kkossev.deviceProfileLibV4, line 875
-        } // library marker kkossev.deviceProfileLibV4, line 876
-        return true // library marker kkossev.deviceProfileLibV4, line 877
-    } // library marker kkossev.deviceProfileLibV4, line 878
-    else { // library marker kkossev.deviceProfileLibV4, line 879
-        logTrace "sendAttribute: not a virtual device (device.controllerType = ${device.controllerType}), continue " // library marker kkossev.deviceProfileLibV4, line 880
-    } // library marker kkossev.deviceProfileLibV4, line 881
-    boolean isTuyaDP // library marker kkossev.deviceProfileLibV4, line 882
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 883
-    def preference = dpMap.dp   // TODO - remove it? // library marker kkossev.deviceProfileLibV4, line 884
-    try { // library marker kkossev.deviceProfileLibV4, line 885
-        isTuyaDP = dpMap.dp instanceof Number       // check if dpMap.dp is a number // library marker kkossev.deviceProfileLibV4, line 886
-    } // library marker kkossev.deviceProfileLibV4, line 887
-    catch (e) { // library marker kkossev.deviceProfileLibV4, line 888
-        if (debug) { log.warn "sendAttribute: exception ${e} caught while checking isNumber() preference ${preference}" } // library marker kkossev.deviceProfileLibV4, line 889
-        return false // library marker kkossev.deviceProfileLibV4, line 890
-    } // library marker kkossev.deviceProfileLibV4, line 891
-    if (dpMap.dp != null && isTuyaDP) { // library marker kkossev.deviceProfileLibV4, line 892
-        // Tuya DP // library marker kkossev.deviceProfileLibV4, line 893
-        cmds = sendTuyaParameter(dpMap,  par, scaledValue) // library marker kkossev.deviceProfileLibV4, line 894
-        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 895
-            logWarn "sendAttribute: sendTuyaParameter par ${par} scaledValue ${scaledValue} returned null or empty list" // library marker kkossev.deviceProfileLibV4, line 896
-            return false // library marker kkossev.deviceProfileLibV4, line 897
-        } // library marker kkossev.deviceProfileLibV4, line 898
-        else { // library marker kkossev.deviceProfileLibV4, line 899
-            logDebug "sendAttribute: successfluly executed sendAttribute <b>$customSetFunction</b>(<b>$val</b> (scaledValue=${scaledValue}))" // library marker kkossev.deviceProfileLibV4, line 900
-            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 901
-            return true // library marker kkossev.deviceProfileLibV4, line 902
-        } // library marker kkossev.deviceProfileLibV4, line 903
-    } // library marker kkossev.deviceProfileLibV4, line 904
-    /* groovylint-disable-next-line EmptyIfStatement */ // library marker kkossev.deviceProfileLibV4, line 905
-    else if (dpMap.at != null && dpMap.at == 'virtual') { // library marker kkossev.deviceProfileLibV4, line 906
-    // send a virtual attribute // library marker kkossev.deviceProfileLibV4, line 907
-    } // library marker kkossev.deviceProfileLibV4, line 908
-    else if (dpMap.at != null) { // library marker kkossev.deviceProfileLibV4, line 909
-        // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 910
-        cmds = zclWriteAttribute(dpMap, scaledValue) // library marker kkossev.deviceProfileLibV4, line 911
-        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 912
-            logWarn "sendAttribute: failed to write cluster:attribute ${dpMap.at} value ${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 913
-            return false // library marker kkossev.deviceProfileLibV4, line 914
-        } // library marker kkossev.deviceProfileLibV4, line 915
-    } // library marker kkossev.deviceProfileLibV4, line 916
-    else { // library marker kkossev.deviceProfileLibV4, line 917
-        logWarn "sendAttribute: invalid dp or at value <b>${dpMap.dp}</b> for parameter <b>${par}</b>" // library marker kkossev.deviceProfileLibV4, line 918
-        return false // library marker kkossev.deviceProfileLibV4, line 919
-    } // library marker kkossev.deviceProfileLibV4, line 920
-    logDebug "sendAttribute: successfluly executed sendAttribute <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 921
-    sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 922
-    return true // library marker kkossev.deviceProfileLibV4, line 923
-} // library marker kkossev.deviceProfileLibV4, line 924
-
-@Field static Map debugCommandsMap = ['printFingerprintsV4':'', 'printPreferences':'', 'resetStats':'', 'updateAllPreferences': '', 'resetPreferencesToDefaults': '', 'initialize': '', 'validateAndFixPreferences': '', 'profilesV4info': '', 'clearProfilesCache': 'clearProfilesCacheInfo'] // library marker kkossev.deviceProfileLibV4, line 926
-
-/** // library marker kkossev.deviceProfileLibV4, line 928
- * SENDS a list of Zigbee commands to be sent to the device. // library marker kkossev.deviceProfileLibV4, line 929
- * @param command - The command to send. Must be one of the commands defined in the DEVICE.commands map. // library marker kkossev.deviceProfileLibV4, line 930
- * @param val     - The value to send with the command, can be null. // library marker kkossev.deviceProfileLibV4, line 931
- * @return true on success, false otherwise. // library marker kkossev.deviceProfileLibV4, line 932
- */ // library marker kkossev.deviceProfileLibV4, line 933
-public boolean sendCommand(final String command_orig=null, final String val_orig=null) { // library marker kkossev.deviceProfileLibV4, line 934
-    //logDebug "sending command ${command}(${val}))" // library marker kkossev.deviceProfileLibV4, line 935
-    final String command = command_orig?.trim() // library marker kkossev.deviceProfileLibV4, line 936
-    final String val = val_orig?.trim() // library marker kkossev.deviceProfileLibV4, line 937
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 938
-
-    // Hidden command to enable/disable debug commands dynamically // library marker kkossev.deviceProfileLibV4, line 940
-    if (command == '_DEBUG') { // library marker kkossev.deviceProfileLibV4, line 941
-        if (val in ['true', '1']) { _DEBUG = true; logInfo "Debug commands ENABLED via _DEBUG command"; return true } // library marker kkossev.deviceProfileLibV4, line 942
-        else if (val in ['false', '0']) { _DEBUG = false; logInfo "Debug commands DISABLED via _DEBUG command"; return true } // library marker kkossev.deviceProfileLibV4, line 943
-        else { logWarn "_DEBUG command requires value: true/false or 1/0"; return false } // library marker kkossev.deviceProfileLibV4, line 944
-    } // library marker kkossev.deviceProfileLibV4, line 945
-    Map supportedCommandsMap = DEVICE?.commands as Map ?: [:] // library marker kkossev.deviceProfileLibV4, line 946
-
-    if (_DEBUG || settings.logEnable) { supportedCommandsMap += debugCommandsMap } // library marker kkossev.deviceProfileLibV4, line 948
-    if (supportedCommandsMap?.isEmpty()) { logInfo "sendCommand: no commands defined for device profile ${getDeviceProfile()} !"; return false } // library marker kkossev.deviceProfileLibV4, line 949
-
-    // Create supportedCommandsList based on the same condition // library marker kkossev.deviceProfileLibV4, line 951
-    List supportedCommandsList // library marker kkossev.deviceProfileLibV4, line 952
-    if (_DEBUG || settings.logEnable) { // library marker kkossev.deviceProfileLibV4, line 953
-        supportedCommandsList = supportedCommandsMap.keySet() as List // library marker kkossev.deviceProfileLibV4, line 954
-    } else { // library marker kkossev.deviceProfileLibV4, line 955
-        supportedCommandsList = DEVICE?.commands?.keySet() as List ?: [] // library marker kkossev.deviceProfileLibV4, line 956
-    } // library marker kkossev.deviceProfileLibV4, line 957
-
-    // check if the command is defined in the supported commands // library marker kkossev.deviceProfileLibV4, line 959
-    if (command == null || !(command in supportedCommandsList)) { // library marker kkossev.deviceProfileLibV4, line 960
-        logInfo "sendCommand: the command <b>${(command ?: '')}</b> for device profile '${DEVICE?.description}' must be one of these : ${supportedCommandsList}" // library marker kkossev.deviceProfileLibV4, line 961
-        return false // library marker kkossev.deviceProfileLibV4, line 962
-    } // library marker kkossev.deviceProfileLibV4, line 963
-
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 965
-    def func, funcResult // library marker kkossev.deviceProfileLibV4, line 966
-    try { // library marker kkossev.deviceProfileLibV4, line 967
-        // Search in the merged supportedCommandsMap (includes debug commands when enabled) // library marker kkossev.deviceProfileLibV4, line 968
-        func = supportedCommandsMap.find { it.key == command }.value // library marker kkossev.deviceProfileLibV4, line 969
-        // added 01/25/2025 : the commands now can be shortened // library marker kkossev.deviceProfileLibV4, line 970
-        if (func == null || func == '') { // library marker kkossev.deviceProfileLibV4, line 971
-            func = command // library marker kkossev.deviceProfileLibV4, line 972
-        } // library marker kkossev.deviceProfileLibV4, line 973
-        if (val != null && val != '') { // library marker kkossev.deviceProfileLibV4, line 974
-            logInfo "executed <b>$func</b>($val)" // library marker kkossev.deviceProfileLibV4, line 975
-            funcResult = "${func}"(val) // library marker kkossev.deviceProfileLibV4, line 976
-        } // library marker kkossev.deviceProfileLibV4, line 977
-        else { // library marker kkossev.deviceProfileLibV4, line 978
-            logInfo "executed <b>$func</b>()" // library marker kkossev.deviceProfileLibV4, line 979
-            funcResult = "${func}"() // library marker kkossev.deviceProfileLibV4, line 980
-        } // library marker kkossev.deviceProfileLibV4, line 981
-    } // library marker kkossev.deviceProfileLibV4, line 982
-    catch (e) { // library marker kkossev.deviceProfileLibV4, line 983
-        logWarn "sendCommand: Exception '${e}' caught while processing <b>$func</b>(${val})" // library marker kkossev.deviceProfileLibV4, line 984
-        return false // library marker kkossev.deviceProfileLibV4, line 985
-    } // library marker kkossev.deviceProfileLibV4, line 986
-    // funcResult is expected to be list of commands to be sent to the device, but can also return boolean or null // library marker kkossev.deviceProfileLibV4, line 987
-    // check if the result is a list of commands // library marker kkossev.deviceProfileLibV4, line 988
-    /* groovylint-disable-next-line Instanceof */ // library marker kkossev.deviceProfileLibV4, line 989
-    if (funcResult instanceof List) { // library marker kkossev.deviceProfileLibV4, line 990
-        cmds = funcResult // library marker kkossev.deviceProfileLibV4, line 991
-        if (cmds != null && cmds != []) { // library marker kkossev.deviceProfileLibV4, line 992
-            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 993
-        } // library marker kkossev.deviceProfileLibV4, line 994
-    } // library marker kkossev.deviceProfileLibV4, line 995
-    else if (funcResult == null) { // library marker kkossev.deviceProfileLibV4, line 996
-        return false // library marker kkossev.deviceProfileLibV4, line 997
-    } // library marker kkossev.deviceProfileLibV4, line 998
-     else { // library marker kkossev.deviceProfileLibV4, line 999
-        logDebug "sendCommand: <b>$func</b>(${val}) returned <b>${funcResult}</b> instead of a list of commands!" // library marker kkossev.deviceProfileLibV4, line 1000
-        return false // library marker kkossev.deviceProfileLibV4, line 1001
-    } // library marker kkossev.deviceProfileLibV4, line 1002
-    return true // library marker kkossev.deviceProfileLibV4, line 1003
-} // library marker kkossev.deviceProfileLibV4, line 1004
-
-/** // library marker kkossev.deviceProfileLibV4, line 1006
- * This method takes a string parameter and a boolean debug flag as input and returns a map containing the input details. // library marker kkossev.deviceProfileLibV4, line 1007
- * The method checks if the input parameter is defined in the device preferences and returns null if it is not. // library marker kkossev.deviceProfileLibV4, line 1008
- * It then checks if the input parameter is a boolean value and skips it if it is. // library marker kkossev.deviceProfileLibV4, line 1009
- * The method also checks if the input parameter is a number and sets the isTuyaDP flag accordingly. // library marker kkossev.deviceProfileLibV4, line 1010
- * If the input parameter is read-only, the method returns null. // library marker kkossev.deviceProfileLibV4, line 1011
- * The method then populates the input map with the name, type, title, description, range, options, and default value of the input parameter. // library marker kkossev.deviceProfileLibV4, line 1012
- * If the input parameter type is not supported, the method returns null. // library marker kkossev.deviceProfileLibV4, line 1013
- * @param param The input parameter to be checked. // library marker kkossev.deviceProfileLibV4, line 1014
- * @param debug A boolean flag indicating whether to log debug messages or not. // library marker kkossev.deviceProfileLibV4, line 1015
- * @return A map containing the input details. // library marker kkossev.deviceProfileLibV4, line 1016
- */ // library marker kkossev.deviceProfileLibV4, line 1017
-public Map inputIt(String paramPar, boolean debug = false) { // library marker kkossev.deviceProfileLibV4, line 1018
-    String param = paramPar.trim() // library marker kkossev.deviceProfileLibV4, line 1019
-    Map input = [:] // library marker kkossev.deviceProfileLibV4, line 1020
-    Map foundMap = [:] // library marker kkossev.deviceProfileLibV4, line 1021
-    if (!(param in DEVICE?.preferences)) { if (debug) { log.warn "inputIt: preference ${param} not defined for this device!" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 1022
-    Object preference // library marker kkossev.deviceProfileLibV4, line 1023
-    try { preference = DEVICE?.preferences["$param"] } // library marker kkossev.deviceProfileLibV4, line 1024
-    catch (e) { if (debug) { log.warn "inputIt: exception ${e} caught while parsing preference ${param} value ${preference}" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 1025
-    //  check for boolean values // library marker kkossev.deviceProfileLibV4, line 1026
-    try { if (preference in [true, false]) { if (debug) { log.warn "inputIt: preference ${param} is boolean value ${preference} - skipping it for now!" } ; return [:] } } // library marker kkossev.deviceProfileLibV4, line 1027
-    catch (e) { if (debug) { log.warn "inputIt: exception ${e} caught while checking for boolean values preference ${param} value ${preference}" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 1028
-    /* // library marker kkossev.deviceProfileLibV4, line 1029
-    // TODO - check if this is neccessary? isTuyaDP is not defined! // library marker kkossev.deviceProfileLibV4, line 1030
-    try { isTuyaDP = preference.isNumber() } // library marker kkossev.deviceProfileLibV4, line 1031
-    catch (e) { if (debug) { log.warn "inputIt: exception ${e} caught while checking isNumber() preference ${param} value ${preference}" } ; return [:]  } // library marker kkossev.deviceProfileLibV4, line 1032
-    */ // library marker kkossev.deviceProfileLibV4, line 1033
-    //if (debug) log.debug "inputIt: preference ${param} found. value is ${preference} isTuyaDP=${isTuyaDP}" // library marker kkossev.deviceProfileLibV4, line 1034
-    foundMap = getPreferencesMapByName(param) // library marker kkossev.deviceProfileLibV4, line 1035
-    //if (debug) log.debug "foundMap = ${foundMap}" // library marker kkossev.deviceProfileLibV4, line 1036
-    if (foundMap == null || foundMap?.isEmpty()) { if (debug) { log.warn "inputIt: map not found for param '${param}'!" } ; return [:]  } // library marker kkossev.deviceProfileLibV4, line 1037
-    if (foundMap.rw != 'rw') { if (debug) { log.warn "inputIt: param '${param}' is read only!" } ; return [:]  } // library marker kkossev.deviceProfileLibV4, line 1038
-    if (foundMap.advanced != null && foundMap.advanced == true && settings.advancedOptions != true) { // library marker kkossev.deviceProfileLibV4, line 1039
-        if (debug) { log.debug "inputIt: param '${param}' is advanced!" } // library marker kkossev.deviceProfileLibV4, line 1040
-        return [:] // library marker kkossev.deviceProfileLibV4, line 1041
-    } // library marker kkossev.deviceProfileLibV4, line 1042
-    input.name = foundMap.name // library marker kkossev.deviceProfileLibV4, line 1043
-    input.type = foundMap.type    // bool, enum, number, decimal // library marker kkossev.deviceProfileLibV4, line 1044
-    input.title = foundMap.title // library marker kkossev.deviceProfileLibV4, line 1045
-    //input.description = (foundMap.description ?: foundMap.title)?.replaceAll(/<\/?b>/, '')  // if description is not defined, use the title // library marker kkossev.deviceProfileLibV4, line 1046
-    input.description = foundMap.description ?: ''   // if description is not defined, skip it // library marker kkossev.deviceProfileLibV4, line 1047
-    if (input.type in ['number', 'decimal']) { // library marker kkossev.deviceProfileLibV4, line 1048
-        if (foundMap.min != null && foundMap.max != null) { // library marker kkossev.deviceProfileLibV4, line 1049
-            //input.range = "${foundMap.min}..${foundMap.max}" // library marker kkossev.deviceProfileLibV4, line 1050
-            input.range = "${Math.floor(foundMap.min) as int}..${Math.ceil(foundMap.max) as int}" // library marker kkossev.deviceProfileLibV4, line 1051
-        } // library marker kkossev.deviceProfileLibV4, line 1052
-        if (input.range != null && input.description != null) { // library marker kkossev.deviceProfileLibV4, line 1053
-            if (input.description != '') { input.description += '<br>' } // library marker kkossev.deviceProfileLibV4, line 1054
-            input.description += "<i>Range: ${input.range}</i>" // library marker kkossev.deviceProfileLibV4, line 1055
-            if (foundMap.unit != null && foundMap.unit != '') { // library marker kkossev.deviceProfileLibV4, line 1056
-                input.description += " <i>(${foundMap.unit})</i>" // library marker kkossev.deviceProfileLibV4, line 1057
-            } // library marker kkossev.deviceProfileLibV4, line 1058
-        } // library marker kkossev.deviceProfileLibV4, line 1059
-    } // library marker kkossev.deviceProfileLibV4, line 1060
-    /* groovylint-disable-next-line SpaceAfterClosingBrace */ // library marker kkossev.deviceProfileLibV4, line 1061
-    else if (input.type == 'enum') { // library marker kkossev.deviceProfileLibV4, line 1062
-        input.options = foundMap.map // library marker kkossev.deviceProfileLibV4, line 1063
-    }/* // library marker kkossev.deviceProfileLibV4, line 1064
-    else if (input.type == "bool") { // library marker kkossev.deviceProfileLibV4, line 1065
-        input.options = ["true", "false"] // library marker kkossev.deviceProfileLibV4, line 1066
-    }*/ // library marker kkossev.deviceProfileLibV4, line 1067
-    else { // library marker kkossev.deviceProfileLibV4, line 1068
-        if (debug) { log.warn "inputIt: unsupported type ${input.type} for param '${param}'!" } // library marker kkossev.deviceProfileLibV4, line 1069
-        return [:] // library marker kkossev.deviceProfileLibV4, line 1070
-    } // library marker kkossev.deviceProfileLibV4, line 1071
-    if (foundMap.defVal != null) { // library marker kkossev.deviceProfileLibV4, line 1072
-        input.defaultValue = foundMap.defVal // library marker kkossev.deviceProfileLibV4, line 1073
-    } // library marker kkossev.deviceProfileLibV4, line 1074
-    return input // library marker kkossev.deviceProfileLibV4, line 1075
-} // library marker kkossev.deviceProfileLibV4, line 1076
-
-/** // library marker kkossev.deviceProfileLibV4, line 1078
- * Returns the device name and profile based on the device model and manufacturer. // library marker kkossev.deviceProfileLibV4, line 1079
- * @param model The device model (optional). If not provided, it will be retrieved from the device data value. // library marker kkossev.deviceProfileLibV4, line 1080
- * @param manufacturer The device manufacturer (optional). If not provided, it will be retrieved from the device data value. // library marker kkossev.deviceProfileLibV4, line 1081
- * @return A list containing the device name and profile. // library marker kkossev.deviceProfileLibV4, line 1082
- */ // library marker kkossev.deviceProfileLibV4, line 1083
-public List<String> getDeviceNameAndProfile(String model=null, String manufacturer=null) { // library marker kkossev.deviceProfileLibV4, line 1084
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1085
-    String deviceName = UNKNOWN, deviceProfile = UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1086
-    String deviceModel        = model != null ? model : device.getDataValue('model') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1087
-    String deviceManufacturer = manufacturer != null ? manufacturer : device.getDataValue('manufacturer') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1088
-    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 1089
-    logDebug "getDeviceNameAndProfile: model=${deviceModel} manufacturer=${deviceManufacturer} profiles=${profiles != null}" // library marker kkossev.deviceProfileLibV4, line 1090
-
-    if (profiles != null && !profiles.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1092
-        // explicit loops (not .each{}) so 'return' here exits the whole method on first match - // library marker kkossev.deviceProfileLibV4, line 1093
-        // closure 'return' inside nested .each only exits the innermost closure, causing last-match-wins on duplicate fingerprints // library marker kkossev.deviceProfileLibV4, line 1094
-        for (profileEntry in profiles) { // library marker kkossev.deviceProfileLibV4, line 1095
-            String profileName = profileEntry.key as String // library marker kkossev.deviceProfileLibV4, line 1096
-            Map profileMap = profileEntry.value as Map // library marker kkossev.deviceProfileLibV4, line 1097
-            for (fingerprint in (profileMap.fingerprints ?: [])) { // library marker kkossev.deviceProfileLibV4, line 1098
-                //log.trace "getDeviceNameAndProfile: checking profileName=${profileName} fingerprint=${fingerprint}" // library marker kkossev.deviceProfileLibV4, line 1099
-                if (fingerprint.model == deviceModel && fingerprint.manufacturer == deviceManufacturer) { // library marker kkossev.deviceProfileLibV4, line 1100
-                    deviceProfile = profileName // library marker kkossev.deviceProfileLibV4, line 1101
-                    deviceName = fingerprint.deviceJoinName ?: profileMap.description ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1102
-                    logDebug "getDeviceNameAndProfile: <b>found exact match</b> for model ${deviceModel} manufacturer ${deviceManufacturer} : <b>profileName=${deviceProfile}</b> deviceName =${deviceName}" // library marker kkossev.deviceProfileLibV4, line 1103
-                    return [deviceName, deviceProfile] // library marker kkossev.deviceProfileLibV4, line 1104
-                } // library marker kkossev.deviceProfileLibV4, line 1105
-            } // library marker kkossev.deviceProfileLibV4, line 1106
-        } // library marker kkossev.deviceProfileLibV4, line 1107
-    } // library marker kkossev.deviceProfileLibV4, line 1108
-    logWarn "getDeviceNameAndProfile: <b>NOT FOUND!</b> deviceName =${deviceName} profileName=${deviceProfile} for model ${deviceModel} manufacturer ${deviceManufacturer}" // library marker kkossev.deviceProfileLibV4, line 1109
-    return [deviceName, deviceProfile] // library marker kkossev.deviceProfileLibV4, line 1110
-} // library marker kkossev.deviceProfileLibV4, line 1111
-
-// UNKNOWN is not a final result - it means detection hasn't succeeded yet (missing metadata at pairing time, // library marker kkossev.deviceProfileLibV4, line 1113
-// profiles not loaded yet, or a transient failure). Treat it the same as null so retries keep happening // library marker kkossev.deviceProfileLibV4, line 1114
-// on every init/reload path instead of getting stuck forever after the first failed attempt. // library marker kkossev.deviceProfileLibV4, line 1115
-// Must be public (not private): called from the driver's customInitializeVars(), a different #include'd // library marker kkossev.deviceProfileLibV4, line 1116
-// file/trait - Hubitat composes driver+libraries as separate traits, and a trait's private methods are // library marker kkossev.deviceProfileLibV4, line 1117
-// not visible outside that trait, so a private declaration here throws MissingMethodException when called // library marker kkossev.deviceProfileLibV4, line 1118
-// from the driver (confirmed on-hub: only failed from customInitializeVars(), not from same-file callers). // library marker kkossev.deviceProfileLibV4, line 1119
-public boolean shouldDetectDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1120
-    String currentProfile = state?.deviceProfile // library marker kkossev.deviceProfileLibV4, line 1121
-    return currentProfile == null || currentProfile == '' || currentProfile == UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1122
-} // library marker kkossev.deviceProfileLibV4, line 1123
-
-// called from  initializeVars( fullInit = true) // library marker kkossev.deviceProfileLibV4, line 1125
-public void setDeviceNameAndProfile(String model=null, String manufacturer=null) { // library marker kkossev.deviceProfileLibV4, line 1126
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1127
-
-    // Store previous profile for change detection // library marker kkossev.deviceProfileLibV4, line 1129
-    String previousProfile = getDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1130
-    logDebug "setDeviceNameAndProfile: calling getDeviceNameAndProfile(${model}, ${manufacturer}) previousProfile = ${previousProfile}" // library marker kkossev.deviceProfileLibV4, line 1131
-    def (String deviceName, String deviceProfile) = getDeviceNameAndProfile(model, manufacturer) // library marker kkossev.deviceProfileLibV4, line 1132
-    logDebug "setDeviceNameAndProfile: returned deviceName=${deviceName} deviceProfile=${deviceProfile} previousProfile = ${previousProfile}" // library marker kkossev.deviceProfileLibV4, line 1133
-    String dataValueModel = model != null ? model : device.getDataValue('model') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1134
-    String dataValueManufacturer  = manufacturer != null ? manufacturer : device.getDataValue('manufacturer') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1135
-    if (deviceProfile == null || deviceProfile == UNKNOWN) { // library marker kkossev.deviceProfileLibV4, line 1136
-        logInfo "setDeviceNameAndProfile: unknown model ${dataValueModel} manufacturer ${dataValueManufacturer} previousProfile = ${previousProfile} -> setting state.deviceProfile = UNKNOWN" // library marker kkossev.deviceProfileLibV4, line 1137
-        // don't change the device name when unknown // library marker kkossev.deviceProfileLibV4, line 1138
-        state.deviceProfile = UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1139
-    } // library marker kkossev.deviceProfileLibV4, line 1140
-    logDebug "setDeviceNameAndProfile: deviceName=${deviceName} model=${dataValueModel} manufacturer=${dataValueManufacturer} previousProfile = ${previousProfile}" // library marker kkossev.deviceProfileLibV4, line 1141
-    if (deviceName != null && deviceName != UNKNOWN) { // library marker kkossev.deviceProfileLibV4, line 1142
-        device.setName(deviceName) // library marker kkossev.deviceProfileLibV4, line 1143
-        state.deviceProfile = deviceProfile // library marker kkossev.deviceProfileLibV4, line 1144
-        device.updateSetting('forcedProfile', [value:g_deviceProfilesV4[deviceProfile]?.description, type:'enum']) // library marker kkossev.deviceProfileLibV4, line 1145
-        // Remember that WE set forcedProfile to this value, so a later stale/unchanged forcedProfile // library marker kkossev.deviceProfileLibV4, line 1146
-        // (e.g. left over from a previous device that used to occupy this DNI) is not mistaken for a // library marker kkossev.deviceProfileLibV4, line 1147
-        // deliberate user override and allowed to clobber a fresh, correct fingerprint match - see customUpdated(). // library marker kkossev.deviceProfileLibV4, line 1148
-        // Two mechanisms, because Hubitat's 'settings' binding does NOT reflect updateSetting()/removeSetting() // library marker kkossev.deviceProfileLibV4, line 1149
-        // calls made earlier in the SAME script execution (confirmed: during loadAllDefaults(), settings.forcedProfile // library marker kkossev.deviceProfileLibV4, line 1150
-        // still reads the pre-deletion stale value all the way through, even after deleteAllSettings() ran): // library marker kkossev.deviceProfileLibV4, line 1151
-        //  - justAutoDetected: same-execution signal, read-and-cleared by customUpdated() - robust even when // library marker kkossev.deviceProfileLibV4, line 1152
-        //    'settings' itself is stale within this run (covers the loadAllDefaults() case). // library marker kkossev.deviceProfileLibV4, line 1153
-        //  - lastAutoSyncedProfile: cross-execution signal for the normal case (detection happened in an earlier, // library marker kkossev.deviceProfileLibV4, line 1154
-        //    separate execution, and this is a later standalone Save Preferences where 'settings' IS fresh). // library marker kkossev.deviceProfileLibV4, line 1155
-        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 1156
-        state.profilesV4['lastAutoSyncedProfile'] = deviceProfile // library marker kkossev.deviceProfileLibV4, line 1157
-        state.profilesV4['justAutoDetected'] = true // library marker kkossev.deviceProfileLibV4, line 1158
-        logInfo "device model ${dataValueModel} manufacturer ${dataValueManufacturer} was set to : <b>deviceProfile=${deviceProfile} : deviceName=${deviceName}</b>" // library marker kkossev.deviceProfileLibV4, line 1159
-
-        // Clear any stale WARNING attribute since we successfully set the profile // library marker kkossev.deviceProfileLibV4, line 1161
-        device.deleteCurrentState('WARNING') // library marker kkossev.deviceProfileLibV4, line 1162
-
-        // V4 Profile Management: Handle profile loading and changes // library marker kkossev.deviceProfileLibV4, line 1164
-        if (this.hasProperty('g_currentProfilesV4')) { // library marker kkossev.deviceProfileLibV4, line 1165
-            String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1166
-
-            // Detect profile change // library marker kkossev.deviceProfileLibV4, line 1168
-            if (previousProfile != deviceProfile && previousProfile != 'UNKNOWN') { // library marker kkossev.deviceProfileLibV4, line 1169
-                logInfo "Profile changed from '${previousProfile}' to '${deviceProfile}' - clearing old profile data for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1170
-                g_currentProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 1171
-            } // library marker kkossev.deviceProfileLibV4, line 1172
-
-            // Ensure current profile is loaded // library marker kkossev.deviceProfileLibV4, line 1174
-            ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 1175
-        } // library marker kkossev.deviceProfileLibV4, line 1176
-    } else { // library marker kkossev.deviceProfileLibV4, line 1177
-        logInfo "setDeviceNameAndProfile: deviceName=${deviceName} : device model ${dataValueModel} manufacturer ${dataValueManufacturer} was not found!" // library marker kkossev.deviceProfileLibV4, line 1178
-    } // library marker kkossev.deviceProfileLibV4, line 1179
-} // library marker kkossev.deviceProfileLibV4, line 1180
-
-public List<String> refreshFromConfigureReadList(List<String> refreshList) { // library marker kkossev.deviceProfileLibV4, line 1182
-    logDebug "refreshFromConfigureReadList(${refreshList})" // library marker kkossev.deviceProfileLibV4, line 1183
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1184
-    if (refreshList != null && !refreshList.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1185
-        //List<String> refreshList = DEVICE.refresh // library marker kkossev.deviceProfileLibV4, line 1186
-        for (String k : refreshList) { // library marker kkossev.deviceProfileLibV4, line 1187
-            k = k.replaceAll('\\[|\\]', '') // library marker kkossev.deviceProfileLibV4, line 1188
-            if (k != null) { // library marker kkossev.deviceProfileLibV4, line 1189
-                // check whether the string in the refreshList matches an attribute name in the DEVICE.attributes list // library marker kkossev.deviceProfileLibV4, line 1190
-                Map map = DEVICE.attributes.find { it.name == k } // library marker kkossev.deviceProfileLibV4, line 1191
-                if (map != null) { // library marker kkossev.deviceProfileLibV4, line 1192
-                    Map mfgCode = map.mfgCode != null ? ['mfgCode':map.mfgCode] : [:] // library marker kkossev.deviceProfileLibV4, line 1193
-                    cmds += zigbee.readAttribute(hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[0]), hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[1]), mfgCode, delay = 100) // library marker kkossev.deviceProfileLibV4, line 1194
-                } // library marker kkossev.deviceProfileLibV4, line 1195
-                // check whether the string in the refreshList matches a method defined somewhere in the code // library marker kkossev.deviceProfileLibV4, line 1196
-                if (this.respondsTo(k)) { // library marker kkossev.deviceProfileLibV4, line 1197
-                    cmds += this."${k}"() // library marker kkossev.deviceProfileLibV4, line 1198
-                } // library marker kkossev.deviceProfileLibV4, line 1199
-            } // library marker kkossev.deviceProfileLibV4, line 1200
-        } // library marker kkossev.deviceProfileLibV4, line 1201
-    } // library marker kkossev.deviceProfileLibV4, line 1202
-    return cmds // library marker kkossev.deviceProfileLibV4, line 1203
-} // library marker kkossev.deviceProfileLibV4, line 1204
-
-// called from customRefresh() in the device drivers // library marker kkossev.deviceProfileLibV4, line 1206
-public List<String> refreshFromDeviceProfileList() { // library marker kkossev.deviceProfileLibV4, line 1207
-    logDebug 'refreshFromDeviceProfileList()' // library marker kkossev.deviceProfileLibV4, line 1208
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1209
-    if (DEVICE?.refresh != null) { // library marker kkossev.deviceProfileLibV4, line 1210
-        List<String> refreshList = DEVICE.refresh // library marker kkossev.deviceProfileLibV4, line 1211
-        for (String k : refreshList) { // library marker kkossev.deviceProfileLibV4, line 1212
-            k = k.replaceAll('\\[|\\]', '') // library marker kkossev.deviceProfileLibV4, line 1213
-            if (k != null) { // library marker kkossev.deviceProfileLibV4, line 1214
-                // check whether the string in the refreshList matches an attribute name in the DEVICE.attributes list // library marker kkossev.deviceProfileLibV4, line 1215
-                Map map = DEVICE.attributes.find { it.name == k } // library marker kkossev.deviceProfileLibV4, line 1216
-                if (map != null) { // library marker kkossev.deviceProfileLibV4, line 1217
-                    Map mfgCode = map.mfgCode != null ? ['mfgCode':map.mfgCode] : [:] // library marker kkossev.deviceProfileLibV4, line 1218
-                    cmds += zigbee.readAttribute(hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[0]), hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[1]), mfgCode, delay = 100) // library marker kkossev.deviceProfileLibV4, line 1219
-                } // library marker kkossev.deviceProfileLibV4, line 1220
-                // check whether the string in the refreshList matches a method defined somewhere in the code // library marker kkossev.deviceProfileLibV4, line 1221
-                if (this.respondsTo(k)) { // library marker kkossev.deviceProfileLibV4, line 1222
-                    cmds += this."${k}"() // library marker kkossev.deviceProfileLibV4, line 1223
-                } // library marker kkossev.deviceProfileLibV4, line 1224
-            } // library marker kkossev.deviceProfileLibV4, line 1225
-        } // library marker kkossev.deviceProfileLibV4, line 1226
-    } // library marker kkossev.deviceProfileLibV4, line 1227
-    return cmds // library marker kkossev.deviceProfileLibV4, line 1228
-} // library marker kkossev.deviceProfileLibV4, line 1229
-
-// TODO! - remove? // library marker kkossev.deviceProfileLibV4, line 1231
-List<String> refreshDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1232
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1233
-    if (cmds == []) { cmds = ['delay 299'] } // library marker kkossev.deviceProfileLibV4, line 1234
-    logDebug "refreshDeviceProfile() : ${cmds}" // library marker kkossev.deviceProfileLibV4, line 1235
-    return cmds // library marker kkossev.deviceProfileLibV4, line 1236
-} // library marker kkossev.deviceProfileLibV4, line 1237
-
-// TODO ! - remove? // library marker kkossev.deviceProfileLibV4, line 1239
-List<String> configureDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1240
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1241
-    logDebug "configureDeviceProfile() : ${cmds}" // library marker kkossev.deviceProfileLibV4, line 1242
-    if (cmds == []) { cmds = ['delay 299'] } // library marker kkossev.deviceProfileLibV4, line 1243
-    return cmds // library marker kkossev.deviceProfileLibV4, line 1244
-} // library marker kkossev.deviceProfileLibV4, line 1245
-
-// TODO! - remove? // library marker kkossev.deviceProfileLibV4, line 1247
-List<String> initializeDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1248
-    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1249
-    logDebug "initializeDeviceProfile() : ${cmds}" // library marker kkossev.deviceProfileLibV4, line 1250
-    if (cmds == []) { cmds = ['delay 299',] } // library marker kkossev.deviceProfileLibV4, line 1251
-    return cmds // library marker kkossev.deviceProfileLibV4, line 1252
-} // library marker kkossev.deviceProfileLibV4, line 1253
-
-/** // library marker kkossev.deviceProfileLibV4, line 1255
- * Clears the customJSON attribute if custom profile is not being used // library marker kkossev.deviceProfileLibV4, line 1256
- * Should be called when reverting to standard profiles // library marker kkossev.deviceProfileLibV4, line 1257
- */ // library marker kkossev.deviceProfileLibV4, line 1258
-private void clearCustomJSONAttribute() { // library marker kkossev.deviceProfileLibV4, line 1259
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1260
-    // Only clear if this device doesn't have custom profiles loaded // library marker kkossev.deviceProfileLibV4, line 1261
-    if (!g_customProfilesV4?.containsKey(dni) || g_customProfilesV4[dni] == null) { // library marker kkossev.deviceProfileLibV4, line 1262
-        device.deleteCurrentState('customJSON') // library marker kkossev.deviceProfileLibV4, line 1263
-        logDebug "clearCustomJSONAttribute: cleared customJSON attribute for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1264
-    } // library marker kkossev.deviceProfileLibV4, line 1265
-} // library marker kkossev.deviceProfileLibV4, line 1266
-
-public void deviceProfileInitializeVars(boolean fullInit=false) { // library marker kkossev.deviceProfileLibV4, line 1268
-    logDebug "deviceProfileInitializeVars(${fullInit})" // library marker kkossev.deviceProfileLibV4, line 1269
-    // Eager loading during initialization // library marker kkossev.deviceProfileLibV4, line 1270
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1271
-    if (shouldDetectDeviceProfile()) { // library marker kkossev.deviceProfileLibV4, line 1272
-        setDeviceNameAndProfile() // library marker kkossev.deviceProfileLibV4, line 1273
-    } // library marker kkossev.deviceProfileLibV4, line 1274
-} // library marker kkossev.deviceProfileLibV4, line 1275
-
-public void initEventsDeviceProfile(boolean fullInit=false) { // library marker kkossev.deviceProfileLibV4, line 1277
-    String ps = DEVICE?.device?.powerSource // library marker kkossev.deviceProfileLibV4, line 1278
-    logDebug "initEventsDeviceProfile(${fullInit}) for deviceProfile=${state.deviceProfile} DEVICE?.device?.powerSource=${ps} ps.isEmpty()=${ps?.isEmpty()}" // library marker kkossev.deviceProfileLibV4, line 1279
-    if (ps != null && !ps.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1280
-        sendEvent(name: 'powerSource', value: ps, descriptionText: "Power Source set to '${ps}'", type: 'digital') // library marker kkossev.deviceProfileLibV4, line 1281
-    } // library marker kkossev.deviceProfileLibV4, line 1282
-} // library marker kkossev.deviceProfileLibV4, line 1283
-
-///////////////////////////// Tuya DPs ///////////////////////////////// // library marker kkossev.deviceProfileLibV4, line 1285
-
-// // library marker kkossev.deviceProfileLibV4, line 1287
-// called from parse() // library marker kkossev.deviceProfileLibV4, line 1288
-// returns: true  - do not process this message if the spammy DP is defined in the spammyDPsToIgnore element of the active Device Profile // library marker kkossev.deviceProfileLibV4, line 1289
-//          false - the processing can continue // library marker kkossev.deviceProfileLibV4, line 1290
-// // library marker kkossev.deviceProfileLibV4, line 1291
-public boolean isSpammyDPsToIgnore(Map descMap) { // library marker kkossev.deviceProfileLibV4, line 1292
-    //log.trace "isSpammyDPsToIgnore: ${state.deviceProfile == 'TS0225_LINPTECH_RADAR'} ${descMap.cluster == 'E002'} ${descMap.attrId == 'E00A'} ${settings?.ignoreDistance == true}" // library marker kkossev.deviceProfileLibV4, line 1293
-    if (state.deviceProfile == 'TS0225_LINPTECH_RADAR' && descMap.cluster == 'E002' && descMap.attrId == 'E00A' && settings?.ignoreDistance == true) { return true } // library marker kkossev.deviceProfileLibV4, line 1294
-    if (!(descMap?.clusterId == 'EF00' && (descMap?.command in ['01', '02']))) { return false } // library marker kkossev.deviceProfileLibV4, line 1295
-    if (descMap?.data?.size <= 2) { return false } // library marker kkossev.deviceProfileLibV4, line 1296
-    int dp =  zigbee.convertHexToInt(descMap.data[2]) // library marker kkossev.deviceProfileLibV4, line 1297
-    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1298
-    List spammyList = currentProfile?.spammyDPsToIgnore as List // library marker kkossev.deviceProfileLibV4, line 1299
-    return (spammyList != null && (dp in spammyList) && ((settings?.ignoreDistance ?: false) == true)) // library marker kkossev.deviceProfileLibV4, line 1300
-} // library marker kkossev.deviceProfileLibV4, line 1301
-
-// // library marker kkossev.deviceProfileLibV4, line 1303
-// called from processTuyaDP(), processTuyaDPfromDeviceProfile(), isChattyDeviceReport() // library marker kkossev.deviceProfileLibV4, line 1304
-// returns: true  - do not generate Debug log messages if the chatty DP is defined in the spammyDPsToNotTrace element of the active Device Profile // library marker kkossev.deviceProfileLibV4, line 1305
-//          false - debug logs can be generated // library marker kkossev.deviceProfileLibV4, line 1306
-// // library marker kkossev.deviceProfileLibV4, line 1307
-public boolean isSpammyDPsToNotTrace(Map descMap) { // library marker kkossev.deviceProfileLibV4, line 1308
-    //log.trace "isSpammyDPsToNotTrace: ${state.deviceProfile == 'TS0225_LINPTECH_RADAR'} ${descMap.cluster == 'E002'} ${descMap.attrId == 'E00A'} ${settings?.ignoreDistance == true}" // library marker kkossev.deviceProfileLibV4, line 1309
-    if (state.deviceProfile == 'TS0225_LINPTECH_RADAR' && descMap.cluster == 'E002' && descMap.attrId == 'E00A' && settings?.ignoreDistance == true) { return true } // library marker kkossev.deviceProfileLibV4, line 1310
-    if (!(descMap?.clusterId == 'EF00' && (descMap?.command in ['01', '02']))) { return false } // library marker kkossev.deviceProfileLibV4, line 1311
-    if (descMap?.data?.size <= 2) { return false } // library marker kkossev.deviceProfileLibV4, line 1312
-    int dp = zigbee.convertHexToInt(descMap.data[2]) // library marker kkossev.deviceProfileLibV4, line 1313
-    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1314
-    List spammyList = currentProfile?.spammyDPsToNotTrace as List // library marker kkossev.deviceProfileLibV4, line 1315
-    return (spammyList != null && (dp in spammyList)) // library marker kkossev.deviceProfileLibV4, line 1316
-} // library marker kkossev.deviceProfileLibV4, line 1317
-
-// all DPs are spammy - sent periodically! (this function is not used?) // library marker kkossev.deviceProfileLibV4, line 1319
-public boolean isSpammyDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1320
-    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1321
-    if (!currentProfile) { return false } // library marker kkossev.deviceProfileLibV4, line 1322
-    Boolean isSpammy = currentProfile?.device?.isSpammy ?: false // library marker kkossev.deviceProfileLibV4, line 1323
-    return isSpammy // library marker kkossev.deviceProfileLibV4, line 1324
-} // library marker kkossev.deviceProfileLibV4, line 1325
-
-/* groovylint-disable-next-line UnusedMethodParameter */ // library marker kkossev.deviceProfileLibV4, line 1327
-private List<Object> compareAndConvertStrings(final Map foundItem, String tuyaValue, String hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1328
-    //logTrace "compareAndConvertStrings: tuyaValue='${tuyaValue}' hubitatValue='${hubitatValue}'" // library marker kkossev.deviceProfileLibV4, line 1329
-    String convertedValue = tuyaValue ?: "" // library marker kkossev.deviceProfileLibV4, line 1330
-    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1331
-    if (hubitatValue == null || tuyaValue == null) { // library marker kkossev.deviceProfileLibV4, line 1332
-        // Per requirement: any null hubitatValue forces inequality, regardless of tuyaValue // library marker kkossev.deviceProfileLibV4, line 1333
-        isEqual = false // library marker kkossev.deviceProfileLibV4, line 1334
-    } else { // library marker kkossev.deviceProfileLibV4, line 1335
-        // Safe comparison (may yield true only if hubitatValue non-null and matches tuyaValue) // library marker kkossev.deviceProfileLibV4, line 1336
-        isEqual = ((tuyaValue as String) == (hubitatValue as String)) // library marker kkossev.deviceProfileLibV4, line 1337
-    } // library marker kkossev.deviceProfileLibV4, line 1338
-    if (foundItem?.scale != null && !(foundItem.scale in [0, 1])) { // library marker kkossev.deviceProfileLibV4, line 1339
-        logTrace "compareAndConvertStrings: scale=${foundItem.scale} tuyaValue=${tuyaValue} convertedValue=${convertedValue} hubitatValue=${hubitatValue} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1340
-    } // library marker kkossev.deviceProfileLibV4, line 1341
-    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1342
-} // library marker kkossev.deviceProfileLibV4, line 1343
-
-private List<Object> compareAndConvertNumbers(final Map foundItem, int tuyaValue, int hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1345
-    Integer convertedValue // library marker kkossev.deviceProfileLibV4, line 1346
-    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1347
-    if (foundItem?.scale == null || foundItem?.scale == 0 || foundItem?.scale == 1) {    // compare as integer // library marker kkossev.deviceProfileLibV4, line 1348
-        convertedValue = tuyaValue as int // library marker kkossev.deviceProfileLibV4, line 1349
-    } // library marker kkossev.deviceProfileLibV4, line 1350
-    else { // library marker kkossev.deviceProfileLibV4, line 1351
-        convertedValue  = ((tuyaValue as double) / (foundItem.scale as double)) as int // library marker kkossev.deviceProfileLibV4, line 1352
-    } // library marker kkossev.deviceProfileLibV4, line 1353
-    isEqual = ((convertedValue as int) == (hubitatValue as int)) // library marker kkossev.deviceProfileLibV4, line 1354
-    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1355
-} // library marker kkossev.deviceProfileLibV4, line 1356
-
-private List<Object> compareAndConvertDecimals(final Map foundItem, double tuyaValue, double hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1358
-    Double convertedValue // library marker kkossev.deviceProfileLibV4, line 1359
-    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1360
-    if (foundItem?.scale == null || foundItem?.scale == 0 || foundItem?.scale == 1) { // library marker kkossev.deviceProfileLibV4, line 1361
-        convertedValue = tuyaValue as double // library marker kkossev.deviceProfileLibV4, line 1362
-    } // library marker kkossev.deviceProfileLibV4, line 1363
-    else { // library marker kkossev.deviceProfileLibV4, line 1364
-        convertedValue = (tuyaValue as double) / (foundItem.scale as double) // library marker kkossev.deviceProfileLibV4, line 1365
-    } // library marker kkossev.deviceProfileLibV4, line 1366
-    isEqual = Math.abs((convertedValue as double) - (hubitatValue as double)) < 0.001 // library marker kkossev.deviceProfileLibV4, line 1367
-    logTrace  "compareAndConvertDecimals: tuyaValue=${tuyaValue} foundItem.scale=${foundItem.scale} convertedValue=${convertedValue} to hubitatValue=${hubitatValue} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1368
-    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1369
-} // library marker kkossev.deviceProfileLibV4, line 1370
-
-/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 1372
-private List<Object> compareAndConvertEnumKeys(final Map foundItem, int tuyaValue, hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1373
-    //logTrace "compareAndConvertEnumKeys: tuyaValue=${tuyaValue} hubitatValue=${hubitatValue}" // library marker kkossev.deviceProfileLibV4, line 1374
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1375
-    def convertedValue // library marker kkossev.deviceProfileLibV4, line 1376
-    if (foundItem?.scale == null || foundItem?.scale == 0 || foundItem?.scale == 1) { // library marker kkossev.deviceProfileLibV4, line 1377
-        convertedValue = tuyaValue as int // library marker kkossev.deviceProfileLibV4, line 1378
-        isEqual = ((convertedValue as int) == (safeToInt(hubitatValue))) // library marker kkossev.deviceProfileLibV4, line 1379
-    } // library marker kkossev.deviceProfileLibV4, line 1380
-    else {  // scaled value - divide by scale // library marker kkossev.deviceProfileLibV4, line 1381
-        double hubitatSafeValue = safeToDouble(hubitatValue, -1.0) // library marker kkossev.deviceProfileLibV4, line 1382
-        convertedValue = (tuyaValue as double) / (foundItem.scale as double) // library marker kkossev.deviceProfileLibV4, line 1383
-        if (hubitatSafeValue == -1.0) { // library marker kkossev.deviceProfileLibV4, line 1384
-            isEqual = false // library marker kkossev.deviceProfileLibV4, line 1385
-        } // library marker kkossev.deviceProfileLibV4, line 1386
-        else { // compare as double (float) // library marker kkossev.deviceProfileLibV4, line 1387
-            isEqual = Math.abs((convertedValue as double) - (hubitatSafeValue as double)) < 0.001 // library marker kkossev.deviceProfileLibV4, line 1388
-        } // library marker kkossev.deviceProfileLibV4, line 1389
-    } // library marker kkossev.deviceProfileLibV4, line 1390
-    //logTrace  "compareAndConvertEnumKeys:  tuyaValue=${tuyaValue} foundItem.scale=${foundItem.scale} convertedValue=${convertedValue} to hubitatValue=${hubitatValue} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1391
-    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1392
-} // library marker kkossev.deviceProfileLibV4, line 1393
-
-/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 1395
-private List<Object> compareAndConvertTuyaToHubitatPreferenceValue(final Map foundItem, fncmd, preference) { // library marker kkossev.deviceProfileLibV4, line 1396
-    if (foundItem == null || fncmd == null || preference == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1397
-    if (foundItem?.type == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1398
-    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1399
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1400
-    def tuyaValueScaled     // could be integer or float // library marker kkossev.deviceProfileLibV4, line 1401
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1402
-    def preferenceValue = settings[foundItem.name] // library marker kkossev.deviceProfileLibV4, line 1403
-    switch (foundItem.type) { // library marker kkossev.deviceProfileLibV4, line 1404
-        case 'bool' :       // [0:"OFF", 1:"ON"] // library marker kkossev.deviceProfileLibV4, line 1405
-            (isEqual, tuyaValueScaled) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(preference)) // library marker kkossev.deviceProfileLibV4, line 1406
-            logTrace "compareAndConvertTuyaToHubitatPreferenceValue: bool: preference = ${preference} <b>type=${foundItem.type}</b>  foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> preferenceValue=${preferenceValue} tuyaValueScaled=${tuyaValueScaled} fncmd=${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1407
-            break // library marker kkossev.deviceProfileLibV4, line 1408
-        case 'enum' :       // [0:"inactive", 1:"active"]   map:['75': '0.75 meters', '150': '1.50 meters', '225': '2.25 meters'] // library marker kkossev.deviceProfileLibV4, line 1409
-            Integer scale = (foundItem.scale ?: 0 ) as int // library marker kkossev.deviceProfileLibV4, line 1410
-            if (scale != null && scale != 0 && scale != 1) { // library marker kkossev.deviceProfileLibV4, line 1411
-                preferenceValue = preferenceValue.toString().replace('[', '').replace(']', '') // library marker kkossev.deviceProfileLibV4, line 1412
-                /* groovylint-disable-next-line ParameterReassignment */ // library marker kkossev.deviceProfileLibV4, line 1413
-                preference = preference.toString().replace('[', '').replace(']', '') // library marker kkossev.deviceProfileLibV4, line 1414
-                logTrace "compareAndConvertTuyaToHubitatPreferenceValue: enum: scale=${scale} fncmd=${fncmd} preference=${preference} preferenceValue=${preferenceValue} safeToDouble(fncmd)=${safeToDouble(fncmd)} safeToDouble(preference)=${safeToDouble(preference)}" // library marker kkossev.deviceProfileLibV4, line 1415
-                (isEqual, tuyaValueScaled) = compareAndConvertDecimals(foundItem, safeToDouble(fncmd), safeToDouble(preference)) // library marker kkossev.deviceProfileLibV4, line 1416
-            } // library marker kkossev.deviceProfileLibV4, line 1417
-            else { // library marker kkossev.deviceProfileLibV4, line 1418
-                (isEqual, tuyaValueScaled) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(preference)) // library marker kkossev.deviceProfileLibV4, line 1419
-            } // library marker kkossev.deviceProfileLibV4, line 1420
-            logTrace "compareAndConvertTuyaToHubitatPreferenceValue: enum: preference = ${preference} <b>type=${foundItem.type}</b>  foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> preferenceValue=${preferenceValue} tuyaValueScaled=${tuyaValueScaled} fncmd=${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1421
-            break // library marker kkossev.deviceProfileLibV4, line 1422
-        case 'value' :      // depends on foundItem.scale // library marker kkossev.deviceProfileLibV4, line 1423
-        case 'number' : // library marker kkossev.deviceProfileLibV4, line 1424
-            (isEqual, tuyaValueScaled) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(preference)) // library marker kkossev.deviceProfileLibV4, line 1425
-            logTrace "tuyaValue=${fncmd} tuyaValueScaled=${tuyaValueScaled} preferenceValue = ${preference} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1426
-            break // library marker kkossev.deviceProfileLibV4, line 1427
-       case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 1428
-            (isEqual, tuyaValueScaled) = compareAndConvertDecimals(foundItem, safeToDouble(fncmd), safeToDouble(preference)) // library marker kkossev.deviceProfileLibV4, line 1429
-            logTrace "comparing as float tuyaValue=${fncmd} foundItem.scale=${foundItem.scale} tuyaValueScaled=${tuyaValueScaled} to preferenceValue = ${preference}" // library marker kkossev.deviceProfileLibV4, line 1430
-            break // library marker kkossev.deviceProfileLibV4, line 1431
-        default : // library marker kkossev.deviceProfileLibV4, line 1432
-            logDebug 'compareAndConvertTuyaToHubitatPreferenceValue: unsupported type %{foundItem.type}' // library marker kkossev.deviceProfileLibV4, line 1433
-            return [true, 'none']   // fallback - assume equal // library marker kkossev.deviceProfileLibV4, line 1434
-    } // library marker kkossev.deviceProfileLibV4, line 1435
-    if (isEqual == false) { // library marker kkossev.deviceProfileLibV4, line 1436
-        logDebug "compareAndConvertTuyaToHubitatPreferenceValue: preference = ${preference} <b>type=${foundItem.type}</b>  foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> tuyaValueScaled=${tuyaValueScaled} (scale=${foundItem.scale}) fncmd=${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1437
-    } // library marker kkossev.deviceProfileLibV4, line 1438
-    // // library marker kkossev.deviceProfileLibV4, line 1439
-    return [isEqual, tuyaValueScaled] // library marker kkossev.deviceProfileLibV4, line 1440
-} // library marker kkossev.deviceProfileLibV4, line 1441
-
-// // library marker kkossev.deviceProfileLibV4, line 1443
-// called from process TuyaDP from DeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1444
-// compares the value of the DP foundItem against a Preference with the same name // library marker kkossev.deviceProfileLibV4, line 1445
-// returns: (two results!) // library marker kkossev.deviceProfileLibV4, line 1446
-//    isEqual : true  - if the Tuya DP value equals to the DP calculated value (no need to update the preference) // library marker kkossev.deviceProfileLibV4, line 1447
-//            : true  - if a preference with the same name does not exist (no preference value to update) // library marker kkossev.deviceProfileLibV4, line 1448
-//    isEqual : false - the reported DP value is different than the corresponding preference (the preference needs to be updated!) // library marker kkossev.deviceProfileLibV4, line 1449
-// // library marker kkossev.deviceProfileLibV4, line 1450
-//    hubitatEventValue - the converted DP value, scaled (divided by the scale factor) to match the corresponding preference type value // library marker kkossev.deviceProfileLibV4, line 1451
-// // library marker kkossev.deviceProfileLibV4, line 1452
-//  TODO: refactor! // library marker kkossev.deviceProfileLibV4, line 1453
-// // library marker kkossev.deviceProfileLibV4, line 1454
-/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef, UnusedMethodParameter */ // library marker kkossev.deviceProfileLibV4, line 1455
-private List<Object> compareAndConvertTuyaToHubitatEventValue(Map foundItem, int fncmd_orig, boolean doNotTrace=false) { // library marker kkossev.deviceProfileLibV4, line 1456
-    if (foundItem == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1457
-    if (foundItem.type == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1458
-    int fncmd = fncmd_orig ?: 0 // library marker kkossev.deviceProfileLibV4, line 1459
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1460
-    def hubitatEventValue   // could be integer or float or string // library marker kkossev.deviceProfileLibV4, line 1461
-    boolean isEqual = false // library marker kkossev.deviceProfileLibV4, line 1462
-    switch (foundItem.type) { // library marker kkossev.deviceProfileLibV4, line 1463
-        case 'bool' :       // [0:"OFF", 1:"ON"] // library marker kkossev.deviceProfileLibV4, line 1464
-            (isEqual, hubitatEventValue) = compareAndConvertStrings(foundItem, foundItem.map[fncmd as String] ?: 'unknown', device.currentValue(foundItem.name) ?: 'unknown') // library marker kkossev.deviceProfileLibV4, line 1465
-            break // library marker kkossev.deviceProfileLibV4, line 1466
-        case 'enum' :       // [0:"inactive", 1:"active"]  foundItem.map=[75:0.75 meters, 150:1.50 meters, 225:2.25 meters, 300:3.00 meters, 375:3.75 meters, 450:4.50 meters] // library marker kkossev.deviceProfileLibV4, line 1467
-            //logTrace "compareAndConvertTuyaToHubitatEventValue: enum: foundItem.scale=${foundItem.scale}, fncmd=${fncmd}, device.currentValue(${foundItem.name})=${(device.currentValue(foundItem.name))} map=${foundItem.map}" // library marker kkossev.deviceProfileLibV4, line 1468
-            Object latestEvent = device.currentState(foundItem.name) // library marker kkossev.deviceProfileLibV4, line 1469
-            String dataType = latestEvent?.dataType // library marker kkossev.deviceProfileLibV4, line 1470
-            //logTrace "latestEvent is ${latestEvent} dataType is ${dataType}" // library marker kkossev.deviceProfileLibV4, line 1471
-            // if the attribute is of a type enum, the value is a string. Compare the string values! // library marker kkossev.deviceProfileLibV4, line 1472
-            if (dataType == null || dataType == 'ENUM') { // library marker kkossev.deviceProfileLibV4, line 1473
-                //logTrace "compareAndConvertTuyaToHubitatEventValue: comparing as string fncmd=${fncmd} foundItem.name=${foundItem.name} foundItem.map=${foundItem.map}" // library marker kkossev.deviceProfileLibV4, line 1474
-                String foundItemMapValue = foundItem.map[fncmd as String] ?: 'unknown'      // map indexes are of a type String in g_deviceProfilesV4 !!! // library marker kkossev.deviceProfileLibV4, line 1475
-                //String foundItemMapValue = 'unknown' // library marker kkossev.deviceProfileLibV4, line 1476
-                //logTrace "foundItem.map[fncmd as String] = ${foundItemMapValue}" // library marker kkossev.deviceProfileLibV4, line 1477
-                //logTrace "device.currentValue(${foundItem.name}) = ${device.currentValue(foundItem.name) ?: 'unknown'}" // library marker kkossev.deviceProfileLibV4, line 1478
-                (isEqual, hubitatEventValue) = compareAndConvertStrings(foundItem, foundItemMapValue, device.currentValue(foundItem.name) ?: 'unknown') // library marker kkossev.deviceProfileLibV4, line 1479
-                //logTrace "compareAndConvertTuyaToHubitatEventValue: after compareAndConvertStrings: isEqual=${isEqual} hubitatEventValue=${hubitatEventValue}" // library marker kkossev.deviceProfileLibV4, line 1480
-            } // library marker kkossev.deviceProfileLibV4, line 1481
-            else { // library marker kkossev.deviceProfileLibV4, line 1482
-                (isEqual, hubitatEventValue) = compareAndConvertEnumKeys(foundItem, fncmd, device.currentValue(foundItem.name)) // library marker kkossev.deviceProfileLibV4, line 1483
-            } // library marker kkossev.deviceProfileLibV4, line 1484
-            //logTrace "compareAndConvertTuyaToHubitatEventValue: after compareAndConvertStrings: isEqual=${isEqual} hubitatEventValue=${hubitatEventValue}" // library marker kkossev.deviceProfileLibV4, line 1485
-            break // library marker kkossev.deviceProfileLibV4, line 1486
-        case 'value' :      // depends on foundItem.scale // library marker kkossev.deviceProfileLibV4, line 1487
-        case 'number' : // library marker kkossev.deviceProfileLibV4, line 1488
-            //logTrace "compareAndConvertTuyaToHubitatEventValue: foundItem.scale=${foundItem.scale} fncmd=${fncmd} device.currentValue(${foundItem.name})=${(device.currentValue(foundItem.name))}" // library marker kkossev.deviceProfileLibV4, line 1489
-            (isEqual, hubitatEventValue) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(device.currentValue(foundItem.name))) // library marker kkossev.deviceProfileLibV4, line 1490
-            break // library marker kkossev.deviceProfileLibV4, line 1491
-        case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 1492
-            (isEqual, hubitatEventValue) = compareAndConvertDecimals(foundItem, safeToDouble(fncmd), safeToDouble(device.currentValue(foundItem.name))) // library marker kkossev.deviceProfileLibV4, line 1493
-            break // library marker kkossev.deviceProfileLibV4, line 1494
-        default : // library marker kkossev.deviceProfileLibV4, line 1495
-            logDebug 'compareAndConvertTuyaToHubitatEventValue: unsupported dpType %{foundItem.type}' // library marker kkossev.deviceProfileLibV4, line 1496
-            return [true, 'none']   // fallback - assume equal // library marker kkossev.deviceProfileLibV4, line 1497
-    } // library marker kkossev.deviceProfileLibV4, line 1498
-    //if (!doNotTrace)  log.trace "foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> attrValue=${attrValue} fncmd=${fncmd}  foundItem.scale=${foundItem.scale } valueScaled=${valueScaled} " // library marker kkossev.deviceProfileLibV4, line 1499
-    return [isEqual, hubitatEventValue] // library marker kkossev.deviceProfileLibV4, line 1500
-} // library marker kkossev.deviceProfileLibV4, line 1501
-
-public Integer preProc(final Map foundItem, int fncmd_orig) { // library marker kkossev.deviceProfileLibV4, line 1503
-    Integer fncmd = fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1504
-    if (foundItem == null) { return fncmd } // library marker kkossev.deviceProfileLibV4, line 1505
-    if (foundItem.preProc == null) { return fncmd } // library marker kkossev.deviceProfileLibV4, line 1506
-    String preProcFunction = foundItem.preProc // library marker kkossev.deviceProfileLibV4, line 1507
-    //logDebug "preProc: foundItem.preProc = ${preProcFunction}" // library marker kkossev.deviceProfileLibV4, line 1508
-    // check if preProc method exists // library marker kkossev.deviceProfileLibV4, line 1509
-    if (!this.respondsTo(preProcFunction)) { // library marker kkossev.deviceProfileLibV4, line 1510
-        logDebug "preProc: function <b>${preProcFunction}</b> not found" // library marker kkossev.deviceProfileLibV4, line 1511
-        return fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1512
-    } // library marker kkossev.deviceProfileLibV4, line 1513
-    // execute the preProc function // library marker kkossev.deviceProfileLibV4, line 1514
-    try { // library marker kkossev.deviceProfileLibV4, line 1515
-        fncmd = "$preProcFunction"(fncmd_orig) // library marker kkossev.deviceProfileLibV4, line 1516
-    } // library marker kkossev.deviceProfileLibV4, line 1517
-    catch (e) { // library marker kkossev.deviceProfileLibV4, line 1518
-        logWarn "preProc: Exception '${e}' caught while processing <b>$preProcFunction</b>(<b>$fncmd_orig</b>) (val=${fncmd_orig})" // library marker kkossev.deviceProfileLibV4, line 1519
-        return fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1520
-    } // library marker kkossev.deviceProfileLibV4, line 1521
-    //logDebug "setFunction result is ${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1522
-    return fncmd // library marker kkossev.deviceProfileLibV4, line 1523
-} // library marker kkossev.deviceProfileLibV4, line 1524
-
-// TODO: refactor! // library marker kkossev.deviceProfileLibV4, line 1526
-// called from custom drivers (customParseE002Cluster customParseFC11Cluster customParseOccupancyCluster ...) // library marker kkossev.deviceProfileLibV4, line 1527
-// returns true if the DP was processed successfully, false otherwise. // library marker kkossev.deviceProfileLibV4, line 1528
-public boolean processClusterAttributeFromDeviceProfile(final Map descMap) { // library marker kkossev.deviceProfileLibV4, line 1529
-    logTrace "processClusterAttributeFromDeviceProfile: descMap = ${descMap}" // library marker kkossev.deviceProfileLibV4, line 1530
-    if (state.deviceProfile == null)  { logTrace '<b>state.deviceProfile is missing!<b>'; return false } // library marker kkossev.deviceProfileLibV4, line 1531
-    if (descMap == null || descMap == [:] || descMap.cluster == null || descMap.attrId == null || descMap.value == null) { logTrace '<b>descMap is missing cluster, attribute or value!<b>'; return false } // library marker kkossev.deviceProfileLibV4, line 1532
-
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1534
-    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1535
-    List<Map> attribMap = currentProfile?.attributes // library marker kkossev.deviceProfileLibV4, line 1536
-    if (attribMap == null || attribMap?.isEmpty()) { return false }    // no any attributes are defined in the Device Profile // library marker kkossev.deviceProfileLibV4, line 1537
-
-    String clusterAttribute = "0x${descMap.cluster}:0x${descMap.attrId}" // library marker kkossev.deviceProfileLibV4, line 1539
-    int value // library marker kkossev.deviceProfileLibV4, line 1540
-    try { // library marker kkossev.deviceProfileLibV4, line 1541
-        value = hexStrToUnsignedInt(descMap.value) // library marker kkossev.deviceProfileLibV4, line 1542
-    } // library marker kkossev.deviceProfileLibV4, line 1543
-    catch (e) { // library marker kkossev.deviceProfileLibV4, line 1544
-        logWarn "processClusterAttributeFromDeviceProfile: exception ${e} caught while converting hex value ${descMap.value} to integer" // library marker kkossev.deviceProfileLibV4, line 1545
-        return false // library marker kkossev.deviceProfileLibV4, line 1546
-    } // library marker kkossev.deviceProfileLibV4, line 1547
-    Map foundItem = attribMap.find { it['at'] == clusterAttribute } // library marker kkossev.deviceProfileLibV4, line 1548
-    if (foundItem == null || foundItem == [:]) { // library marker kkossev.deviceProfileLibV4, line 1549
-        // clusterAttribute was not found in the attributes list for this particular deviceProfile // library marker kkossev.deviceProfileLibV4, line 1550
-        // updateStateUnknownclusterAttribute(descMap) // library marker kkossev.deviceProfileLibV4, line 1551
-        // continue processing the descMap report in the old code ... // library marker kkossev.deviceProfileLibV4, line 1552
-        logTrace "processClusterAttributeFromDeviceProfile: clusterAttribute ${clusterAttribute} was not found in the attributes list for this deviceProfile ${DEVICE?.description}" // library marker kkossev.deviceProfileLibV4, line 1553
-        return false // library marker kkossev.deviceProfileLibV4, line 1554
-    } // library marker kkossev.deviceProfileLibV4, line 1555
-    value = convertSignedInts(value, foundItem) // library marker kkossev.deviceProfileLibV4, line 1556
-    return processFoundItem(descMap, foundItem, value, isSpammyDPsToNotTrace(descMap)) // library marker kkossev.deviceProfileLibV4, line 1557
-} // library marker kkossev.deviceProfileLibV4, line 1558
-
-/** // library marker kkossev.deviceProfileLibV4, line 1560
- * Called from standardProcessTuyaDP method in commonLib // library marker kkossev.deviceProfileLibV4, line 1561
- * // library marker kkossev.deviceProfileLibV4, line 1562
- * Processes a Tuya DP (Data Point) received from the device, based on the device profile and its defined Tuya DPs. // library marker kkossev.deviceProfileLibV4, line 1563
- * If a preference exists for the DP, it updates the preference value and sends an event if the DP is declared as an attribute. // library marker kkossev.deviceProfileLibV4, line 1564
- * If no preference exists for the DP, it logs the DP value as an info message. // library marker kkossev.deviceProfileLibV4, line 1565
- * If the DP is spammy (not needed for anything), it does not perform any further processing. // library marker kkossev.deviceProfileLibV4, line 1566
- * // library marker kkossev.deviceProfileLibV4, line 1567
- * @return true if the DP was processed successfully, false otherwise. // library marker kkossev.deviceProfileLibV4, line 1568
- */ // library marker kkossev.deviceProfileLibV4, line 1569
-/* groovylint-disable-next-line UnusedMethodParameter */ // library marker kkossev.deviceProfileLibV4, line 1570
-public boolean processTuyaDPfromDeviceProfile(final Map descMap, final int dp, final int dp_id, final int fncmd_orig, final int dp_len) { // library marker kkossev.deviceProfileLibV4, line 1571
-    logTrace "processTuyaDPfromDeviceProfile: descMap = ${descMap}, dp = ${dp}, dp_id = ${dp_id}, fncmd_orig = ${fncmd_orig}, dp_len = ${dp_len}" // library marker kkossev.deviceProfileLibV4, line 1572
-    int fncmd = fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1573
-    if (state.deviceProfile == null)  { return false } // library marker kkossev.deviceProfileLibV4, line 1574
-    if (isSpammyDPsToIgnore(descMap)) { return true  }       // do not perform any further processing, if this is a spammy report that is not needed for anyhting (such as the LED status) // library marker kkossev.deviceProfileLibV4, line 1575
-    if (isInCooldown()) { logDebug "processTuyaDPfromDeviceProfile: in cooldown period, skipping DP processing"; return true }               // do not perform any further processing, if we are in the cooldown period // library marker kkossev.deviceProfileLibV4, line 1576
-
-    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1578
-    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1579
-    List<Map> tuyaDPsMap = currentProfile?.tuyaDPs // library marker kkossev.deviceProfileLibV4, line 1580
-    if (tuyaDPsMap == null || tuyaDPsMap == [:]) { return false }    // no any Tuya DPs defined in the Device Profile // library marker kkossev.deviceProfileLibV4, line 1581
-
-    Map foundItem = tuyaDPsMap.find { it['dp'] == (dp as int) } // library marker kkossev.deviceProfileLibV4, line 1583
-    if (foundItem == null || foundItem == [:]) { // library marker kkossev.deviceProfileLibV4, line 1584
-        // DP was not found into the tuyaDPs list for this particular deviceProfile // library marker kkossev.deviceProfileLibV4, line 1585
-//      updateStateUnknownDPs(descMap, dp, dp_id, fncmd, dp_len)    // TODO !!!!!!!!!!!!!!!!!!!!!!!!!!!! // library marker kkossev.deviceProfileLibV4, line 1586
-        // continue processing the DP report in the old code ... // library marker kkossev.deviceProfileLibV4, line 1587
-        return false // library marker kkossev.deviceProfileLibV4, line 1588
-    } // library marker kkossev.deviceProfileLibV4, line 1589
-    return processFoundItem(descMap, foundItem, fncmd, isSpammyDPsToNotTrace(descMap)) // library marker kkossev.deviceProfileLibV4, line 1590
-} // library marker kkossev.deviceProfileLibV4, line 1591
-
-/* // library marker kkossev.deviceProfileLibV4, line 1593
- * deviceProfile DP processor : updates the preference value and calls a custom handler or sends an event if the DP is declared as an attribute in the device profile // library marker kkossev.deviceProfileLibV4, line 1594
- */ // library marker kkossev.deviceProfileLibV4, line 1595
-private boolean processFoundItem(final Map descMap, final Map foundItem, int value, boolean doNotTrace = false) { // library marker kkossev.deviceProfileLibV4, line 1596
-    if (foundItem == null) { return false } // library marker kkossev.deviceProfileLibV4, line 1597
-    // added 10/31/2023 - preProc the attribute value if needed // library marker kkossev.deviceProfileLibV4, line 1598
-    if (foundItem.preProc != null) { // library marker kkossev.deviceProfileLibV4, line 1599
-        /* groovylint-disable-next-line ParameterReassignment */ // library marker kkossev.deviceProfileLibV4, line 1600
-        Integer preProcValue = preProc(foundItem, value) // library marker kkossev.deviceProfileLibV4, line 1601
-        if (preProcValue == null) { logDebug "processFoundItem: preProc returned null for ${foundItem.name} value ${value} -> further processing is skipped!" ; return true } // library marker kkossev.deviceProfileLibV4, line 1602
-        if (preProcValue != value) { // library marker kkossev.deviceProfileLibV4, line 1603
-            logDebug "processFoundItem: <b>preProc</b> changed ${foundItem.name} value to ${preProcValue}" // library marker kkossev.deviceProfileLibV4, line 1604
-            /* groovylint-disable-next-line ParameterReassignment */ // library marker kkossev.deviceProfileLibV4, line 1605
-            value = preProcValue as int // library marker kkossev.deviceProfileLibV4, line 1606
-        } // library marker kkossev.deviceProfileLibV4, line 1607
-    } // library marker kkossev.deviceProfileLibV4, line 1608
-    //else { logTrace "processFoundItem: no preProc for ${foundItem.name}" } // library marker kkossev.deviceProfileLibV4, line 1609
-
-    String name = foundItem.name                                   // preference name as in the attributes map // library marker kkossev.deviceProfileLibV4, line 1611
-    String existingPrefValue = settings[foundItem.name] ?: 'none'  // existing preference value // library marker kkossev.deviceProfileLibV4, line 1612
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1613
-    def preferenceValue = null   // preference value // library marker kkossev.deviceProfileLibV4, line 1614
-    //log.trace "settings=${settings}" // library marker kkossev.deviceProfileLibV4, line 1615
-    boolean preferenceExists = (DEVICE?.preferences != null &&  !DEVICE?.preferences?.isEmpty()) ? DEVICE?.preferences?.containsKey(foundItem.name) : false         // check if there is an existing preference for this clusterAttribute // library marker kkossev.deviceProfileLibV4, line 1616
-    //log.trace "preferenceExists=${preferenceExists}" // library marker kkossev.deviceProfileLibV4, line 1617
-    boolean isAttribute = device.hasAttribute(foundItem.name)    // check if there is such a attribute for this clusterAttribute // library marker kkossev.deviceProfileLibV4, line 1618
-    boolean isEqual = false // library marker kkossev.deviceProfileLibV4, line 1619
-    boolean wasChanged = false // library marker kkossev.deviceProfileLibV4, line 1620
-    if (!doNotTrace) { logTrace "processFoundItem: name=${foundItem.name}, isAttribute=${isAttribute}, preferenceExists=${preferenceExists}, existingPrefValue=${existingPrefValue} (type ${foundItem.type}, rw=${foundItem.rw}) value is ${value} (description: ${foundItem.description})" } // library marker kkossev.deviceProfileLibV4, line 1621
-    // check if the clusterAttribute has the same value as the last one, or the value has changed // library marker kkossev.deviceProfileLibV4, line 1622
-    // the previous value may be stored in an attribute, as a preference, as both attribute and preference or not stored anywhere ... // library marker kkossev.deviceProfileLibV4, line 1623
-    String unitText     = foundItem.unit != null ? "$foundItem.unit" : '' // library marker kkossev.deviceProfileLibV4, line 1624
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1625
-    def valueScaled    // can be number or decimal or string // library marker kkossev.deviceProfileLibV4, line 1626
-    String descText = descText  = "${name} is ${value} ${unitText}"    // the default description text for log events // library marker kkossev.deviceProfileLibV4, line 1627
-
-    // TODO - check if clusterAttribute is in the list of the received state.attributes - then we have something to compare ! // library marker kkossev.deviceProfileLibV4, line 1629
-    if (!isAttribute && !preferenceExists) {                    // if the previous value of this clusterAttribute is not stored anywhere - just seend an Info log if Debug is enabled // library marker kkossev.deviceProfileLibV4, line 1630
-        if (!doNotTrace) {                                      // only if the clusterAttribute is not in the spammy list // library marker kkossev.deviceProfileLibV4, line 1631
-            logTrace "processFoundItem: no preference or attribute for ${name} - just log the value, if not equal to the last one..." // library marker kkossev.deviceProfileLibV4, line 1632
-            // TODO - scaledValue ????? TODO! // library marker kkossev.deviceProfileLibV4, line 1633
-            descText  = "${name} is ${value} ${unitText}" // library marker kkossev.deviceProfileLibV4, line 1634
-            if (settings.logEnable) { logInfo "${descText} (Debug logging is enabled)" }  // only when Debug is enabled! // library marker kkossev.deviceProfileLibV4, line 1635
-        } // library marker kkossev.deviceProfileLibV4, line 1636
-        return true         // no more processing is needed, as this clusterAttribute is NOT a preference and NOT an attribute // library marker kkossev.deviceProfileLibV4, line 1637
-    } // library marker kkossev.deviceProfileLibV4, line 1638
-
-    // first, check if there is a preference defined in the deviceProfileV3 to be updated // library marker kkossev.deviceProfileLibV4, line 1640
-    if (preferenceExists && !doNotTrace) {  // do not even try to automatically update the preference if it is in the spammy list! - added 04/23/2024 // library marker kkossev.deviceProfileLibV4, line 1641
-        // preference exists and its's value is extracted // library marker kkossev.deviceProfileLibV4, line 1642
-        (isEqual, preferenceValue)  = compareAndConvertTuyaToHubitatPreferenceValue(foundItem, value, existingPrefValue) // library marker kkossev.deviceProfileLibV4, line 1643
-        logTrace "processFoundItem: preference '${name}' exists with existingPrefValue ${existingPrefValue} (type ${foundItem.type}) -> <b>isEqual=${isEqual} preferenceValue=${preferenceValue}</b>" // library marker kkossev.deviceProfileLibV4, line 1644
-        if (isEqual == true) {              // the preference is not changed - do nothing // library marker kkossev.deviceProfileLibV4, line 1645
-            //log.trace "doNotTrace=${doNotTrace} isSpammyDeviceProfile=${isSpammyDeviceProfile()}" // library marker kkossev.deviceProfileLibV4, line 1646
-            if (!(doNotTrace || isSpammyDeviceProfile())) {                                 // the clusterAttribute value is the same as the preference value - no need to update the preference // library marker kkossev.deviceProfileLibV4, line 1647
-                logDebug "processFoundItem: no change: preference '${name}' existingPrefValue ${existingPrefValue} equals scaled value ${preferenceValue} (clusterAttribute raw value ${value})" // library marker kkossev.deviceProfileLibV4, line 1648
-            } // library marker kkossev.deviceProfileLibV4, line 1649
-        } // library marker kkossev.deviceProfileLibV4, line 1650
-        else {      // the preferences has changed - update it! // library marker kkossev.deviceProfileLibV4, line 1651
-            String scaledPreferenceValue = preferenceValue // library marker kkossev.deviceProfileLibV4, line 1652
-            if (foundItem.type == 'enum' && foundItem.scale != null && foundItem.scale != 0 && foundItem.scale != 1) { // library marker kkossev.deviceProfileLibV4, line 1653
-                scaledPreferenceValue = ((preferenceValue * safeToInt(foundItem.scale)) as int).toString() // library marker kkossev.deviceProfileLibV4, line 1654
-            } // library marker kkossev.deviceProfileLibV4, line 1655
-            logDebug "processFoundItem: preference '${name}' value ${existingPrefValue} <b>differs</b> from the new scaled value ${preferenceValue} (clusterAttribute raw value ${value})" // library marker kkossev.deviceProfileLibV4, line 1656
-            if (settings.logEnable) { logInfo "updating the preference '${name}' from ${existingPrefValue} to ${preferenceValue} (scaledPreferenceValue=${scaledPreferenceValue}, type=${foundItem.type})" } // library marker kkossev.deviceProfileLibV4, line 1657
-            try { // library marker kkossev.deviceProfileLibV4, line 1658
-                device.updateSetting("${name}", [value:scaledPreferenceValue, type:foundItem.type]) // library marker kkossev.deviceProfileLibV4, line 1659
-                wasChanged = true // library marker kkossev.deviceProfileLibV4, line 1660
-            } // library marker kkossev.deviceProfileLibV4, line 1661
-            catch (e) { // library marker kkossev.deviceProfileLibV4, line 1662
-                logWarn "exception ${e} caught while updating preference ${name} to ${preferenceValue}, type ${foundItem.type}" // library marker kkossev.deviceProfileLibV4, line 1663
-            } // library marker kkossev.deviceProfileLibV4, line 1664
-        } // library marker kkossev.deviceProfileLibV4, line 1665
-    } // library marker kkossev.deviceProfileLibV4, line 1666
-    else {    // no preference exists for this clusterAttribute // library marker kkossev.deviceProfileLibV4, line 1667
-        // if not in the spammy list - log it! // library marker kkossev.deviceProfileLibV4, line 1668
-        unitText = foundItem.unit != null ? "$foundItem.unit" : ''      // TODO - check if unitText must be declared here or outside the if block // library marker kkossev.deviceProfileLibV4, line 1669
-        //logInfo "${name} is ${value} ${unitText}" // library marker kkossev.deviceProfileLibV4, line 1670
-    } // library marker kkossev.deviceProfileLibV4, line 1671
-
-    // second, send an event if this is declared as an attribute! // library marker kkossev.deviceProfileLibV4, line 1673
-    if (isAttribute) {                                         // this clusterAttribute has an attribute that must be sent in an Event // library marker kkossev.deviceProfileLibV4, line 1674
-        (isEqual, valueScaled) = compareAndConvertTuyaToHubitatEventValue(foundItem, value, doNotTrace) // library marker kkossev.deviceProfileLibV4, line 1675
-        if (isEqual == false) { logTrace "attribute '${name}' exists (type ${foundItem.type}), value ${value} -> <b>isEqual=${isEqual} valueScaled=${valueScaled}</b> wasChanged=${wasChanged}" } // library marker kkossev.deviceProfileLibV4, line 1676
-        descText  = "${name} is ${valueScaled} ${unitText}" // library marker kkossev.deviceProfileLibV4, line 1677
-        if (settings?.logEnable == true) { descText += " (raw:${value})" } // library marker kkossev.deviceProfileLibV4, line 1678
-        if (state.states != null && state.states['isRefresh'] == true) { descText += ' [refresh]' } // library marker kkossev.deviceProfileLibV4, line 1679
-        if (isEqual && !wasChanged) {                        // this DP report has the same value as the last one - just send a debug log and move along! // library marker kkossev.deviceProfileLibV4, line 1680
-            if (!doNotTrace) { // library marker kkossev.deviceProfileLibV4, line 1681
-                if (settings.logEnable) { logDebug "${descText } (no change)" } // library marker kkossev.deviceProfileLibV4, line 1682
-            } // library marker kkossev.deviceProfileLibV4, line 1683
-            if (foundItem.processDuplicated == true) { // library marker kkossev.deviceProfileLibV4, line 1684
-                logDebug 'processDuplicated=true -> continue' // library marker kkossev.deviceProfileLibV4, line 1685
-            } // library marker kkossev.deviceProfileLibV4, line 1686
-
-            // patch for inverted motion sensor 2-in-1 // library marker kkossev.deviceProfileLibV4, line 1688
-            if (name == 'motion' && is2in1()) {                 // TODO - remove the patch !! // library marker kkossev.deviceProfileLibV4, line 1689
-                logDebug 'patch for inverted motion sensor 2-in-1' // library marker kkossev.deviceProfileLibV4, line 1690
-            // continue ... // library marker kkossev.deviceProfileLibV4, line 1691
-            } // library marker kkossev.deviceProfileLibV4, line 1692
-
-            else { // library marker kkossev.deviceProfileLibV4, line 1694
-                if (state.states != null && state.states['isRefresh'] == true) { // library marker kkossev.deviceProfileLibV4, line 1695
-                    logTrace 'isRefresh = true - continue and send an event, although there was no change...' // library marker kkossev.deviceProfileLibV4, line 1696
-                } // library marker kkossev.deviceProfileLibV4, line 1697
-                else { // library marker kkossev.deviceProfileLibV4, line 1698
-                    //log.trace "should not be here !!!!!!!!!!" // library marker kkossev.deviceProfileLibV4, line 1699
-                    return true       // we are done (if there was potentially a preference, it should be already set to the same value) // library marker kkossev.deviceProfileLibV4, line 1700
-                } // library marker kkossev.deviceProfileLibV4, line 1701
-            } // library marker kkossev.deviceProfileLibV4, line 1702
-        } // library marker kkossev.deviceProfileLibV4, line 1703
-
-        // clusterAttribute value (value) is not equal to the attribute last value or was changed- we must send an update event! // library marker kkossev.deviceProfileLibV4, line 1705
-        int divider = safeToInt(foundItem.scale ?: 1) ?: 1 // library marker kkossev.deviceProfileLibV4, line 1706
-        float valueCorrected = value / divider // library marker kkossev.deviceProfileLibV4, line 1707
-        if (!doNotTrace) { logTrace "value=${value} foundItem.scale=${foundItem.scale}  divider=${divider} valueCorrected=${valueCorrected}" } // library marker kkossev.deviceProfileLibV4, line 1708
-        // process the events in the device specific driver.. // library marker kkossev.deviceProfileLibV4, line 1709
-        if (this.respondsTo('customProcessDeviceProfileEvent')) { // library marker kkossev.deviceProfileLibV4, line 1710
-            customProcessDeviceProfileEvent(descMap, name, valueScaled, unitText, descText)             // used in Zigbee_TRV // library marker kkossev.deviceProfileLibV4, line 1711
-        } // library marker kkossev.deviceProfileLibV4, line 1712
-        else { // library marker kkossev.deviceProfileLibV4, line 1713
-            // no custom handler - send the event as usual // library marker kkossev.deviceProfileLibV4, line 1714
-            sendEvent(name : name, value : valueScaled, unit:unitText, descriptionText: descText, type: 'physical', isStateChange: true)    // attribute value is changed - send an event ! // library marker kkossev.deviceProfileLibV4, line 1715
-            if (!doNotTrace) { // library marker kkossev.deviceProfileLibV4, line 1716
-                logTrace "event ${name} sent w/ valueScaled ${valueScaled}" // library marker kkossev.deviceProfileLibV4, line 1717
-                logInfo "${descText}"   // TODO - send info log only if the value has changed?   // TODO - check whether Info log will be sent also for spammy clusterAttribute ? // library marker kkossev.deviceProfileLibV4, line 1718
-            } // library marker kkossev.deviceProfileLibV4, line 1719
-        } // library marker kkossev.deviceProfileLibV4, line 1720
-    } // library marker kkossev.deviceProfileLibV4, line 1721
-    return true     // all processing was done here! // library marker kkossev.deviceProfileLibV4, line 1722
-} // library marker kkossev.deviceProfileLibV4, line 1723
-
-// not used ? (except for debugging)? TODO // library marker kkossev.deviceProfileLibV4, line 1725
-public boolean validateAndFixPreferences(String debugStr) { return validateAndFixPreferences(debugStr.toBoolean() as boolean) } // library marker kkossev.deviceProfileLibV4, line 1726
-public boolean validateAndFixPreferences(boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 1727
-    //debug = true // library marker kkossev.deviceProfileLibV4, line 1728
-    if (debug) { logTrace "validateAndFixPreferences: preferences=${DEVICE?.preferences}" } // library marker kkossev.deviceProfileLibV4, line 1729
-    if (DEVICE?.preferences == null || DEVICE?.preferences == [:]) { logDebug "validateAndFixPreferences: no preferences defined for device profile ${getDeviceProfile()}" ; return false } // library marker kkossev.deviceProfileLibV4, line 1730
-    int validationFailures = 0, validationFixes = 0, total = 0 // library marker kkossev.deviceProfileLibV4, line 1731
-    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1732
-    def oldSettingValue, newValue // library marker kkossev.deviceProfileLibV4, line 1733
-    String settingType = '' // library marker kkossev.deviceProfileLibV4, line 1734
-    DEVICE?.preferences.each { // library marker kkossev.deviceProfileLibV4, line 1735
-        Map foundMap = getPreferencesMapByName(it.key) // library marker kkossev.deviceProfileLibV4, line 1736
-        if (foundMap == null || foundMap == [:]) { logDebug "validateAndFixPreferences: map not found for preference ${it.key}" ; return false } // library marker kkossev.deviceProfileLibV4, line 1737
-        settingType = device.getSettingType(it.key) ; oldSettingValue = device.getSetting(it.key) // library marker kkossev.deviceProfileLibV4, line 1738
-        if (settingType == null) { logDebug "validateAndFixPreferences: settingType not found for preference ${it.key}" ; return false } // library marker kkossev.deviceProfileLibV4, line 1739
-        if (debug) { logTrace "validateAndFixPreferences: preference ${it.key} (dp=${it.value}) oldSettingValue = ${oldSettingValue} mapType = ${foundMap.type} settingType=${settingType}" } // library marker kkossev.deviceProfileLibV4, line 1740
-        if (foundMap.type != settingType) { // library marker kkossev.deviceProfileLibV4, line 1741
-            logDebug "validateAndFixPreferences: preference ${it.key} (dp=${it.value}) new mapType = ${foundMap.type} <b>differs</b> from the old settingType=${settingType} (oldSettingValue = ${oldSettingValue}) " // library marker kkossev.deviceProfileLibV4, line 1742
-            validationFailures ++ // library marker kkossev.deviceProfileLibV4, line 1743
-            // remove the setting and create a new one using the foundMap.type // library marker kkossev.deviceProfileLibV4, line 1744
-            try { // library marker kkossev.deviceProfileLibV4, line 1745
-                device.removeSetting(it.key) ; logDebug "validateAndFixPreferences: removing setting ${it.key}" // library marker kkossev.deviceProfileLibV4, line 1746
-            } catch (e) { // library marker kkossev.deviceProfileLibV4, line 1747
-                logWarn "validateAndFixPreferences: exception ${e} caught while removing setting ${it.key}" ; return false // library marker kkossev.deviceProfileLibV4, line 1748
-            } // library marker kkossev.deviceProfileLibV4, line 1749
-            // first, try to use the old setting value // library marker kkossev.deviceProfileLibV4, line 1750
-            try { // library marker kkossev.deviceProfileLibV4, line 1751
-                // correct the oldSettingValue type // library marker kkossev.deviceProfileLibV4, line 1752
-                if (foundMap.type == 'decimal')     { newValue = oldSettingValue.toDouble() } // library marker kkossev.deviceProfileLibV4, line 1753
-                else if (foundMap.type == 'number') { newValue = oldSettingValue.toInteger() } // library marker kkossev.deviceProfileLibV4, line 1754
-                else if (foundMap.type == 'bool')   { newValue = oldSettingValue == 'true' ? 1 : 0 } // library marker kkossev.deviceProfileLibV4, line 1755
-                else if (foundMap.type == 'enum') { // library marker kkossev.deviceProfileLibV4, line 1756
-                    // check if the old settingValue was 'true' or 'false' and convert it to 1 or 0 // library marker kkossev.deviceProfileLibV4, line 1757
-                    if (oldSettingValue == 'true' || oldSettingValue == 'false' || oldSettingValue == true || oldSettingValue == false) { // library marker kkossev.deviceProfileLibV4, line 1758
-                        newValue = (oldSettingValue == 'true' || oldSettingValue == true) ? '1' : '0' // library marker kkossev.deviceProfileLibV4, line 1759
-                    } // library marker kkossev.deviceProfileLibV4, line 1760
-                    // check if there are any period chars in the foundMap.map string keys as String and format the settingValue as string with 2 decimals // library marker kkossev.deviceProfileLibV4, line 1761
-                    else if (foundMap.map.keySet().toString().any { it.contains('.') }) { // library marker kkossev.deviceProfileLibV4, line 1762
-                        newValue = String.format('%.2f', oldSettingValue) // library marker kkossev.deviceProfileLibV4, line 1763
-                    } else { // library marker kkossev.deviceProfileLibV4, line 1764
-                        // format the settingValue as a string of the integer value // library marker kkossev.deviceProfileLibV4, line 1765
-                        newValue = String.format('%d', oldSettingValue) // library marker kkossev.deviceProfileLibV4, line 1766
-                    } // library marker kkossev.deviceProfileLibV4, line 1767
-                } // library marker kkossev.deviceProfileLibV4, line 1768
-                device.updateSetting(it.key, [value:newValue, type:foundMap.type]) // library marker kkossev.deviceProfileLibV4, line 1769
-                logDebug "validateAndFixPreferences: removed and updated setting ${it.key} from old type ${settingType} to new type ${foundMap.type} with the old value ${oldSettingValue} to new value ${newValue}" // library marker kkossev.deviceProfileLibV4, line 1770
-                validationFixes ++ // library marker kkossev.deviceProfileLibV4, line 1771
-            } // library marker kkossev.deviceProfileLibV4, line 1772
-            catch (e) { // library marker kkossev.deviceProfileLibV4, line 1773
-                logWarn "validateAndFixPreferences: exception '${e}' caught while creating setting ${it.key} with type ${foundMap.type} to new type ${foundMap.type} with the old value ${oldSettingValue} to new value ${newValue}" // library marker kkossev.deviceProfileLibV4, line 1774
-                // change the settingValue to the foundMap default value // library marker kkossev.deviceProfileLibV4, line 1775
-                try { // library marker kkossev.deviceProfileLibV4, line 1776
-                    settingValue = foundMap.defVal // library marker kkossev.deviceProfileLibV4, line 1777
-                    device.updateSetting(it.key, [value:settingValue, type:foundMap.type]) // library marker kkossev.deviceProfileLibV4, line 1778
-                    logDebug "validateAndFixPreferences: updated setting ${it.key} from old type ${settingType} to new type ${foundMap.type} with <b>default</b> value ${newValue} " // library marker kkossev.deviceProfileLibV4, line 1779
-                    validationFixes ++ // library marker kkossev.deviceProfileLibV4, line 1780
-                } catch (e2) { // library marker kkossev.deviceProfileLibV4, line 1781
-                    logWarn "<b>validateAndFixPreferences: exception '${e2}' caught while setting default value ... Giving up!</b>" ; return false // library marker kkossev.deviceProfileLibV4, line 1782
-                } // library marker kkossev.deviceProfileLibV4, line 1783
-            } // library marker kkossev.deviceProfileLibV4, line 1784
-        } // library marker kkossev.deviceProfileLibV4, line 1785
-        total ++ // library marker kkossev.deviceProfileLibV4, line 1786
-    } // library marker kkossev.deviceProfileLibV4, line 1787
-    logDebug "validateAndFixPreferences: total = ${total} validationFailures = ${validationFailures} validationFixes = ${validationFixes}" // library marker kkossev.deviceProfileLibV4, line 1788
-    return true // library marker kkossev.deviceProfileLibV4, line 1789
-} // library marker kkossev.deviceProfileLibV4, line 1790
-
-public String fingerprintIt(Map profileMap, Map fingerprint) { // library marker kkossev.deviceProfileLibV4, line 1792
-    if (profileMap == null) { return 'profileMap is null' } // library marker kkossev.deviceProfileLibV4, line 1793
-    if (fingerprint == null) { return 'fingerprint is null' } // library marker kkossev.deviceProfileLibV4, line 1794
-    Map defaultFingerprint = profileMap.defaultFingerprint ?: [:] // library marker kkossev.deviceProfileLibV4, line 1795
-    // if there is no defaultFingerprint, use the fingerprint as is // library marker kkossev.deviceProfileLibV4, line 1796
-    if (defaultFingerprint == [:]) { // library marker kkossev.deviceProfileLibV4, line 1797
-        return fingerprint.toString() // library marker kkossev.deviceProfileLibV4, line 1798
-    } // library marker kkossev.deviceProfileLibV4, line 1799
-    // for the missing keys, use the default values // library marker kkossev.deviceProfileLibV4, line 1800
-    String fingerprintStr = '' // library marker kkossev.deviceProfileLibV4, line 1801
-    defaultFingerprint.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1802
-        String keyValue = fingerprint[key] ?: value // library marker kkossev.deviceProfileLibV4, line 1803
-        fingerprintStr += "${key}:'${keyValue}', " // library marker kkossev.deviceProfileLibV4, line 1804
-    } // library marker kkossev.deviceProfileLibV4, line 1805
-    // remove the last comma and space // library marker kkossev.deviceProfileLibV4, line 1806
-    fingerprintStr = fingerprintStr[0..-3] // library marker kkossev.deviceProfileLibV4, line 1807
-    return fingerprintStr // library marker kkossev.deviceProfileLibV4, line 1808
-} // library marker kkossev.deviceProfileLibV4, line 1809
-
-// debug/test method - prints all fingerprints in the g_deviceFingerprintsV4 map // library marker kkossev.deviceProfileLibV4, line 1811
-public void printFingerprintsV4() { // library marker kkossev.deviceProfileLibV4, line 1812
-    int count = 0 // library marker kkossev.deviceProfileLibV4, line 1813
-    String fingerprintsText = "printFingerprintsV4: <br>" // library marker kkossev.deviceProfileLibV4, line 1814
-
-    if (g_deviceFingerprintsV4 != null && !g_deviceFingerprintsV4?.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1816
-        g_deviceFingerprintsV4.each { profileName, profileData -> // library marker kkossev.deviceProfileLibV4, line 1817
-            profileData.fingerprints?.each { fingerprint -> // library marker kkossev.deviceProfileLibV4, line 1818
-                fingerprintsText += "  ${fingerprint}<br>" // library marker kkossev.deviceProfileLibV4, line 1819
-                count++ // library marker kkossev.deviceProfileLibV4, line 1820
-            } // library marker kkossev.deviceProfileLibV4, line 1821
-        } // library marker kkossev.deviceProfileLibV4, line 1822
-    } else { // library marker kkossev.deviceProfileLibV4, line 1823
-        fingerprintsText += "<b>No g_deviceFingerprintsV4 available!</b><br>" // library marker kkossev.deviceProfileLibV4, line 1824
-    } // library marker kkossev.deviceProfileLibV4, line 1825
-    fingerprintsText += "<br><b>Total fingerprints: ${count}</b> size of fingerprintsText=${fingerprintsText.length()}" // library marker kkossev.deviceProfileLibV4, line 1826
-    logInfo fingerprintsText // library marker kkossev.deviceProfileLibV4, line 1827
-} // library marker kkossev.deviceProfileLibV4, line 1828
-
-public void printPreferences() { // library marker kkossev.deviceProfileLibV4, line 1830
-    logDebug "printPreferences: DEVICE?.preferences=${DEVICE?.preferences}" // library marker kkossev.deviceProfileLibV4, line 1831
-    if (DEVICE != null && DEVICE?.preferences != null && DEVICE?.preferences != [:] && DEVICE?.device?.isDepricated != true) { // library marker kkossev.deviceProfileLibV4, line 1832
-        (DEVICE?.preferences).each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1833
-            Map inputMap = inputIt(key, true)   // debug = true // library marker kkossev.deviceProfileLibV4, line 1834
-            if (inputMap != null && inputMap != [:]) { // library marker kkossev.deviceProfileLibV4, line 1835
-                log.info inputMap // library marker kkossev.deviceProfileLibV4, line 1836
-            } // library marker kkossev.deviceProfileLibV4, line 1837
-        } // library marker kkossev.deviceProfileLibV4, line 1838
-    } // library marker kkossev.deviceProfileLibV4, line 1839
-} // library marker kkossev.deviceProfileLibV4, line 1840
-
-void profilesV4info() { // library marker kkossev.deviceProfileLibV4, line 1842
-    int size = g_deviceProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1843
-    int fingerprintSize = g_deviceFingerprintsV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1844
-    int currentProfileSize = g_currentProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1845
-    List keys = g_deviceProfilesV4 ? new ArrayList(g_deviceProfilesV4.keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1846
-    List fingerprintKeys = g_deviceFingerprintsV4 ? new ArrayList(g_deviceFingerprintsV4.keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1847
-    List currentProfileKeys = g_currentProfilesV4 ? new ArrayList(g_currentProfilesV4.keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1848
-
-    // Count computed fingerprints // library marker kkossev.deviceProfileLibV4, line 1850
-    int totalComputedFingerprints = 0 // library marker kkossev.deviceProfileLibV4, line 1851
-    g_deviceFingerprintsV4.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1852
-        totalComputedFingerprints += value.computedFingerprints?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1853
-    } // library marker kkossev.deviceProfileLibV4, line 1854
-
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1856
-    boolean hasCurrentProfile = g_currentProfilesV4.containsKey(dni) // library marker kkossev.deviceProfileLibV4, line 1857
-
-    // Check for custom profiles // library marker kkossev.deviceProfileLibV4, line 1859
-    boolean hasCustomProfiles = (dni && this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) // library marker kkossev.deviceProfileLibV4, line 1860
-    int customProfileCount = hasCustomProfiles ? (g_customProfilesV4[dni]?.size() ?: 0) : 0 // library marker kkossev.deviceProfileLibV4, line 1861
-
-    // Get profile source information from state // library marker kkossev.deviceProfileLibV4, line 1863
-    String lastJSONSource = state.profilesV4?.get('lastJSONSource') ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 1864
-    String customFilename = state.profilesV4?.get('customJSONFilename') // library marker kkossev.deviceProfileLibV4, line 1865
-    String customVersion = state.profilesV4?.get('customVersion') // library marker kkossev.deviceProfileLibV4, line 1866
-    String customTimestamp = state.profilesV4?.get('customTimestamp') // library marker kkossev.deviceProfileLibV4, line 1867
-    String standardVersion = state.profilesV4?.get('version') // library marker kkossev.deviceProfileLibV4, line 1868
-    String standardTimestamp = state.profilesV4?.get('timestamp') // library marker kkossev.deviceProfileLibV4, line 1869
-
-    // Determine current source // library marker kkossev.deviceProfileLibV4, line 1871
-    String currentSource = hasCustomProfiles ? "CUSTOM" : "STANDARD" // library marker kkossev.deviceProfileLibV4, line 1872
-
-    logInfo "profilesV4info: ========== STANDARD PROFILES ==========" // library marker kkossev.deviceProfileLibV4, line 1874
-    logInfo "profilesV4info: g_deviceProfilesV4 size=${size} keys=${keys}" // library marker kkossev.deviceProfileLibV4, line 1875
-    if (standardVersion) { // library marker kkossev.deviceProfileLibV4, line 1876
-        logInfo "profilesV4info: Standard JSON version=${standardVersion}, timestamp=${standardTimestamp}" // library marker kkossev.deviceProfileLibV4, line 1877
-    } // library marker kkossev.deviceProfileLibV4, line 1878
-    logInfo "profilesV4info: g_deviceFingerprintsV4 size=${fingerprintSize}" // library marker kkossev.deviceProfileLibV4, line 1879
-    logInfo "profilesV4info: total computed fingerprint strings=${totalComputedFingerprints}" // library marker kkossev.deviceProfileLibV4, line 1880
-
-    if (hasCustomProfiles) { // library marker kkossev.deviceProfileLibV4, line 1882
-        logInfo "profilesV4info: ========== CUSTOM PROFILES ==========" // library marker kkossev.deviceProfileLibV4, line 1883
-        logInfo "profilesV4info: g_customProfilesV4 for device ${dni}: ${customProfileCount} profiles" // library marker kkossev.deviceProfileLibV4, line 1884
-        List customKeys = g_customProfilesV4[dni] ? new ArrayList(g_customProfilesV4[dni].keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1885
-        logInfo "profilesV4info: Custom profile keys=${customKeys}" // library marker kkossev.deviceProfileLibV4, line 1886
-        if (customFilename) { // library marker kkossev.deviceProfileLibV4, line 1887
-            logInfo "profilesV4info: Custom filename='${customFilename}'" // library marker kkossev.deviceProfileLibV4, line 1888
-        } // library marker kkossev.deviceProfileLibV4, line 1889
-        if (customVersion) { // library marker kkossev.deviceProfileLibV4, line 1890
-            logInfo "profilesV4info: Custom version=${customVersion}, timestamp=${customTimestamp}" // library marker kkossev.deviceProfileLibV4, line 1891
-        } // library marker kkossev.deviceProfileLibV4, line 1892
-    } // library marker kkossev.deviceProfileLibV4, line 1893
-
-    logInfo "profilesV4info: ========== CURRENT DEVICE STATUS ==========" // library marker kkossev.deviceProfileLibV4, line 1895
-    logInfo "profilesV4info: Device ${dni} is using <b>${currentSource}</b> profiles" // library marker kkossev.deviceProfileLibV4, line 1896
-    logInfo "profilesV4info: Last JSON source: ${lastJSONSource}" // library marker kkossev.deviceProfileLibV4, line 1897
-    logInfo "profilesV4info: Current device profile name: ${state.deviceProfile ?: 'UNKNOWN'}" // library marker kkossev.deviceProfileLibV4, line 1898
-    logInfo "profilesV4info: g_currentProfilesV4 size=${currentProfileSize} keys=${currentProfileKeys}" // library marker kkossev.deviceProfileLibV4, line 1899
-
-    if (hasCurrentProfile) { // library marker kkossev.deviceProfileLibV4, line 1901
-        Map currentProfile = g_currentProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 1902
-        logInfo "profilesV4info: Current profile for this device (${dni}) has ${currentProfile?.keySet()?.size() ?: 0} sections" // library marker kkossev.deviceProfileLibV4, line 1903
-        if (currentProfile != null && !currentProfile.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1904
-            logInfo "profilesV4info: Current profile sections: ${currentProfile?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 1905
-            logInfo "profilesV4info: Current profile JSON data: ${JsonOutput.toJson(currentProfile)}" // library marker kkossev.deviceProfileLibV4, line 1906
-        } else { // library marker kkossev.deviceProfileLibV4, line 1907
-            logWarn "profilesV4info: Current profile is NULL or EMPTY" // library marker kkossev.deviceProfileLibV4, line 1908
-        } // library marker kkossev.deviceProfileLibV4, line 1909
-    } // library marker kkossev.deviceProfileLibV4, line 1910
-    else { // library marker kkossev.deviceProfileLibV4, line 1911
-        logWarn "profilesV4info: This device (${dni}) has NO current profile loaded" // library marker kkossev.deviceProfileLibV4, line 1912
-    } // library marker kkossev.deviceProfileLibV4, line 1913
-} // library marker kkossev.deviceProfileLibV4, line 1914
-
-void clearProfilesCache() { // library marker kkossev.deviceProfileLibV4, line 1916
-    g_deviceProfilesV4 = null // library marker kkossev.deviceProfileLibV4, line 1917
-    g_deviceFingerprintsV4 = null // library marker kkossev.deviceProfileLibV4, line 1918
-    g_currentProfilesV4 = null // library marker kkossev.deviceProfileLibV4, line 1919
-    g_profilesLoaded = false // library marker kkossev.deviceProfileLibV4, line 1920
-    g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 1921
-    resetCooldownFlag()    // explicit cache clear always allows an immediate reload // library marker kkossev.deviceProfileLibV4, line 1922
-
-    // Also clear custom profiles for this device if any // library marker kkossev.deviceProfileLibV4, line 1924
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1925
-    if (dni && this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 1926
-        g_customProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 1927
-        logDebug "clearProfilesCache: also cleared custom profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1928
-    } // library marker kkossev.deviceProfileLibV4, line 1929
-} // library marker kkossev.deviceProfileLibV4, line 1930
-
-void clearProfilesCacheInfo() { // library marker kkossev.deviceProfileLibV4, line 1932
-    int before = g_deviceProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1933
-    int beforeFingerprints = g_deviceFingerprintsV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1934
-    int beforeCurrentProfiles = g_currentProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1935
-
-    // Check for custom profiles before clearing // library marker kkossev.deviceProfileLibV4, line 1937
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1938
-    boolean hadCustomProfiles = (dni && this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) // library marker kkossev.deviceProfileLibV4, line 1939
-    int customProfileCount = hadCustomProfiles ? (g_customProfilesV4[dni]?.size() ?: 0) : 0 // library marker kkossev.deviceProfileLibV4, line 1940
-
-    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 1942
-
-    if (hadCustomProfiles) { // library marker kkossev.deviceProfileLibV4, line 1944
-        logInfo "clearProfilesCache: cleared ${before} V4 profiles, ${beforeFingerprints} fingerprint entries, ${beforeCurrentProfiles} current profiles, and ${customProfileCount} CUSTOM profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1945
-    } else { // library marker kkossev.deviceProfileLibV4, line 1946
-        logInfo "clearProfilesCache: cleared ${before} V4 profiles, ${beforeFingerprints} fingerprint entries, and ${beforeCurrentProfiles} current profiles" // library marker kkossev.deviceProfileLibV4, line 1947
-    } // library marker kkossev.deviceProfileLibV4, line 1948
-} // library marker kkossev.deviceProfileLibV4, line 1949
-
-
-/** // library marker kkossev.deviceProfileLibV4, line 1952
- * Reconstructs a complete fingerprint Map by merging original fingerprint with defaultFingerprint values // library marker kkossev.deviceProfileLibV4, line 1953
- * This is similar to fingerprintIt() but returns a Map instead of a formatted String // library marker kkossev.deviceProfileLibV4, line 1954
- */ // library marker kkossev.deviceProfileLibV4, line 1955
-private Map reconstructFingerprint(Map profileMap, Map fingerprint) { // library marker kkossev.deviceProfileLibV4, line 1956
-    if (profileMap == null || fingerprint == null) {  // library marker kkossev.deviceProfileLibV4, line 1957
-        return fingerprint ?: [:]  // library marker kkossev.deviceProfileLibV4, line 1958
-    } // library marker kkossev.deviceProfileLibV4, line 1959
-
-    Map defaultFingerprint = profileMap.defaultFingerprint ?: [:] // library marker kkossev.deviceProfileLibV4, line 1961
-    // if there is no defaultFingerprint, use the fingerprint as is // library marker kkossev.deviceProfileLibV4, line 1962
-    if (defaultFingerprint == [:]) { // library marker kkossev.deviceProfileLibV4, line 1963
-        return fingerprint // library marker kkossev.deviceProfileLibV4, line 1964
-    } // library marker kkossev.deviceProfileLibV4, line 1965
-
-    // Create a new Map with default values, then overlay with actual fingerprint values // library marker kkossev.deviceProfileLibV4, line 1967
-    Map reconstructed = [:] // library marker kkossev.deviceProfileLibV4, line 1968
-    defaultFingerprint.each { key, defaultValue -> // library marker kkossev.deviceProfileLibV4, line 1969
-        reconstructed[key] = fingerprint[key] ?: defaultValue // library marker kkossev.deviceProfileLibV4, line 1970
-    } // library marker kkossev.deviceProfileLibV4, line 1971
-
-    // Add any additional keys that exist in fingerprint but not in defaultFingerprint // library marker kkossev.deviceProfileLibV4, line 1973
-    fingerprint.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1974
-        if (!reconstructed.containsKey(key)) { // library marker kkossev.deviceProfileLibV4, line 1975
-            reconstructed[key] = value // library marker kkossev.deviceProfileLibV4, line 1976
-        } // library marker kkossev.deviceProfileLibV4, line 1977
-    } // library marker kkossev.deviceProfileLibV4, line 1978
-
-    return reconstructed // library marker kkossev.deviceProfileLibV4, line 1980
-} // library marker kkossev.deviceProfileLibV4, line 1981
-
-@Field static boolean g_OneTimeProfileLoadAttempted = false // library marker kkossev.deviceProfileLibV4, line 1983
-
-boolean loadProfilesFromJSON() { // library marker kkossev.deviceProfileLibV4, line 1985
-    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 1986
-        logDebug "loadProfilesFromJSON: in cooldown period, skipping profile load attempt" // library marker kkossev.deviceProfileLibV4, line 1987
-        return false // library marker kkossev.deviceProfileLibV4, line 1988
-    } // library marker kkossev.deviceProfileLibV4, line 1989
-    // Always load the STANDARD profiles file here: g_deviceProfilesV4 is shared JVM-wide by ALL devices // library marker kkossev.deviceProfileLibV4, line 1990
-    // using this driver, and this lazy load runs in the context of whichever device happens to need // library marker kkossev.deviceProfileLibV4, line 1991
-    // profiles first. Sourcing the filename from that device's per-device state (custom JSON filename) // library marker kkossev.deviceProfileLibV4, line 1992
-    // used to poison the shared cache with one device's custom profiles for every other device. // library marker kkossev.deviceProfileLibV4, line 1993
-    // Custom profiles are delivered per-device only, via the g_customProfilesV4[dni] overlay // library marker kkossev.deviceProfileLibV4, line 1994
-    // (see ensureProfilesLoaded / loadCustomProfilesForDevice). // library marker kkossev.deviceProfileLibV4, line 1995
-    String fileName = DEFAULT_PROFILES_FILENAME // library marker kkossev.deviceProfileLibV4, line 1996
-    state.profilesV4['lastUsedHeFile'] = fileName // library marker kkossev.deviceProfileLibV4, line 1997
-    def data = readFile(fileName) // library marker kkossev.deviceProfileLibV4, line 1998
-    if (data == null) { // library marker kkossev.deviceProfileLibV4, line 1999
-        logWarn "loadProfilesFromJSON: readFile returned null for ${fileName}" // library marker kkossev.deviceProfileLibV4, line 2000
-        String lastError = state.profilesV4['lastReadFileError'] ?: 'unknown error' // library marker kkossev.deviceProfileLibV4, line 2001
-        logWarn "loadProfilesFromJSON: lastReadFileError = ${lastError} for ${fileName} g_OneTimeProfileLoadAttempted=${g_OneTimeProfileLoadAttempted}" // library marker kkossev.deviceProfileLibV4, line 2002
-        // if the file was not found, and we have not yet attempted to download it from GitHub, do it now // library marker kkossev.deviceProfileLibV4, line 2003
-        if ((lastError.contains('Not Found') || lastError.contains('404')) && !g_OneTimeProfileLoadAttempted) { // library marker kkossev.deviceProfileLibV4, line 2004
-            sendInfoEvent "loadProfilesFromJSON: file ${fileName} not found - one-time attempt to download from GitHub..." // library marker kkossev.deviceProfileLibV4, line 2005
-            g_OneTimeProfileLoadAttempted = true // library marker kkossev.deviceProfileLibV4, line 2006
-            clearProfilesCache()   // clear any partially loaded profiles // library marker kkossev.deviceProfileLibV4, line 2007
-            runIn(2, 'oneTimeUpdateFromGitHub', [data: [fileName: fileName]]) // library marker kkossev.deviceProfileLibV4, line 2008
-        } // library marker kkossev.deviceProfileLibV4, line 2009
-        startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2010
-        return false // library marker kkossev.deviceProfileLibV4, line 2011
-    } // library marker kkossev.deviceProfileLibV4, line 2012
-    return loadProfilesFromJSONstring(data) // library marker kkossev.deviceProfileLibV4, line 2013
-} // library marker kkossev.deviceProfileLibV4, line 2014
-
-void oneTimeUpdateFromGitHub(Map data) { // library marker kkossev.deviceProfileLibV4, line 2016
-    String fileName = data?.fileName ?: DEFAULT_PROFILES_FILENAME // library marker kkossev.deviceProfileLibV4, line 2017
-    String gitHubUrl = defaultGitHubURL  // Use default URL // library marker kkossev.deviceProfileLibV4, line 2018
-    logDebug "oneTimeUpdateFromGitHub: attempting to download ${fileName} and update product profiles from GitHub url ${gitHubUrl}..." // library marker kkossev.deviceProfileLibV4, line 2019
-    downloadFromGitHubAndSaveToHE(gitHubUrl) // library marker kkossev.deviceProfileLibV4, line 2020
-} // library marker kkossev.deviceProfileLibV4, line 2021
-
-
-// called froloadProfilesFromJSON // library marker kkossev.deviceProfileLibV4, line 2024
-public def readFile(fName) { // library marker kkossev.deviceProfileLibV4, line 2025
-    return readFile(fName, true) // library marker kkossev.deviceProfileLibV4, line 2026
-} // library marker kkossev.deviceProfileLibV4, line 2027
-
-// allowRetryOnSslError: internal - set false on the retry attempt so we only ever retry once // library marker kkossev.deviceProfileLibV4, line 2029
-public def readFile(fName, boolean allowRetryOnSslError) { // library marker kkossev.deviceProfileLibV4, line 2030
-    long contentStartTime = now() // library marker kkossev.deviceProfileLibV4, line 2031
-    // URL-encode the filename to handle spaces and special characters // library marker kkossev.deviceProfileLibV4, line 2032
-    String encodedFileName = URLEncoder.encode(fName, "UTF-8") // library marker kkossev.deviceProfileLibV4, line 2033
-    String uri = "http://${location.hub.localIP}:8080/local/${encodedFileName}" // library marker kkossev.deviceProfileLibV4, line 2034
-
-    def params = [ // library marker kkossev.deviceProfileLibV4, line 2036
-        uri: uri, // library marker kkossev.deviceProfileLibV4, line 2037
-        textParser: true, // library marker kkossev.deviceProfileLibV4, line 2038
-        // Inert on a genuine plain-http connection (no TLS handshake, nothing to validate), but PKIX // library marker kkossev.deviceProfileLibV4, line 2039
-        // 'unable to find valid certification path' failures have been reported on this call even with // library marker kkossev.deviceProfileLibV4, line 2040
-        // hub security disabled - if the request ends up on TLS for any reason, skip cert validation. // library marker kkossev.deviceProfileLibV4, line 2041
-        ignoreSSLIssues: true, // library marker kkossev.deviceProfileLibV4, line 2042
-        // This call runs while holding the device's singleThreaded semaphore (often from the parse path); // library marker kkossev.deviceProfileLibV4, line 2043
-        // without an explicit timeout a hung connection blocks ALL queued methods until the platform's // library marker kkossev.deviceProfileLibV4, line 2044
-        // 120s semaphore limit kills them ('Failed to acquire semaphore ... within 120 seconds'). // library marker kkossev.deviceProfileLibV4, line 2045
-        timeout: 20, // library marker kkossev.deviceProfileLibV4, line 2046
-    ] // library marker kkossev.deviceProfileLibV4, line 2047
-    if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2048
-    state.profilesV4['lastReadFileError'] = '' // library marker kkossev.deviceProfileLibV4, line 2049
-    try { // library marker kkossev.deviceProfileLibV4, line 2050
-        httpGet(params) { resp -> // library marker kkossev.deviceProfileLibV4, line 2051
-            if(resp!= null) { // library marker kkossev.deviceProfileLibV4, line 2052
-                def data = resp.getData(); // library marker kkossev.deviceProfileLibV4, line 2053
-                logDebug "readFile: read ${data.length} chars from ${uri}" // library marker kkossev.deviceProfileLibV4, line 2054
-                long contentEndTime = now() // library marker kkossev.deviceProfileLibV4, line 2055
-                long contentDuration = contentEndTime - contentStartTime // library marker kkossev.deviceProfileLibV4, line 2056
-                logDebug "Performance: Content=${contentDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2057
-                state.profilesV4['lastReadFileError'] = 'OK' // library marker kkossev.deviceProfileLibV4, line 2058
-                return data // library marker kkossev.deviceProfileLibV4, line 2059
-            } // library marker kkossev.deviceProfileLibV4, line 2060
-            else { // library marker kkossev.deviceProfileLibV4, line 2061
-                log.error "${device?.displayName}  Null Response" // library marker kkossev.deviceProfileLibV4, line 2062
-                state.profilesV4['lastReadFileError'] = 'null response' // library marker kkossev.deviceProfileLibV4, line 2063
-            } // library marker kkossev.deviceProfileLibV4, line 2064
-        } // library marker kkossev.deviceProfileLibV4, line 2065
-    } catch (exception) { // library marker kkossev.deviceProfileLibV4, line 2066
-        String msg = exception.message ?: '' // library marker kkossev.deviceProfileLibV4, line 2067
-        // PKIX/certificate-chain errors have been reported on this plain http:// local-storage read // library marker kkossev.deviceProfileLibV4, line 2068
-        // (root cause on the hub side not identified yet - seen even with hub security disabled) - // library marker kkossev.deviceProfileLibV4, line 2069
-        // retry once after a short delay in case the condition is transient. // library marker kkossev.deviceProfileLibV4, line 2070
-        boolean isSslError = msg.contains('PKIX') || msg.contains('SSLHandshake') || msg.contains('certification path') // library marker kkossev.deviceProfileLibV4, line 2071
-        if (isSslError && allowRetryOnSslError) { // library marker kkossev.deviceProfileLibV4, line 2072
-            logWarn "readFile: SSL/certificate exception reading ${fName} (${msg}) - retrying once after a short delay" // library marker kkossev.deviceProfileLibV4, line 2073
-            pauseExecution(1000) // library marker kkossev.deviceProfileLibV4, line 2074
-            return readFile(fName, false) // library marker kkossev.deviceProfileLibV4, line 2075
-        } // library marker kkossev.deviceProfileLibV4, line 2076
-        log.error "${device?.displayName} Connection Exception: ${exception.message} (uri=${uri})" // library marker kkossev.deviceProfileLibV4, line 2077
-        state.profilesV4['lastReadFileError'] = exception.message // library marker kkossev.deviceProfileLibV4, line 2078
-        return null; // library marker kkossev.deviceProfileLibV4, line 2079
-    } // library marker kkossev.deviceProfileLibV4, line 2080
-} // library marker kkossev.deviceProfileLibV4, line 2081
-
-
-
-boolean loadProfilesFromJSONstring(stringifiedJSON) { // library marker kkossev.deviceProfileLibV4, line 2085
-    long startTime = now() // library marker kkossev.deviceProfileLibV4, line 2086
-
-    // idempotent : don't re-parse if already populated // library marker kkossev.deviceProfileLibV4, line 2088
-    if (g_deviceProfilesV4 != null && !g_deviceProfilesV4?.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2089
-        logDebug "loadProfilesFromJSON: already loaded (${g_deviceProfilesV4.size()} profiles)" // library marker kkossev.deviceProfileLibV4, line 2090
-        return true // library marker kkossev.deviceProfileLibV4, line 2091
-    } // library marker kkossev.deviceProfileLibV4, line 2092
-    try { // library marker kkossev.deviceProfileLibV4, line 2093
-        logDebug "loadProfilesFromJSON: start loading device profiles from JSON..." // library marker kkossev.deviceProfileLibV4, line 2094
-        if (!stringifiedJSON) { // library marker kkossev.deviceProfileLibV4, line 2095
-            logWarn "loadProfilesFromJSON: stringifiedJSON is empty/null" // library marker kkossev.deviceProfileLibV4, line 2096
-            return false // library marker kkossev.deviceProfileLibV4, line 2097
-        } // library marker kkossev.deviceProfileLibV4, line 2098
-
-        def jsonSlurper = new JsonSlurper(); // library marker kkossev.deviceProfileLibV4, line 2100
-        def parsed = jsonSlurper.parseText("${stringifiedJSON}"); // library marker kkossev.deviceProfileLibV4, line 2101
-
-        def dp = parsed?.deviceProfiles // library marker kkossev.deviceProfileLibV4, line 2103
-        if (!(dp instanceof Map) || dp.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2104
-            logWarn "loadProfilesFromJSON: parsed deviceProfiles missing or empty" // library marker kkossev.deviceProfileLibV4, line 2105
-            startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2106
-            return false // library marker kkossev.deviceProfileLibV4, line 2107
-        } // library marker kkossev.deviceProfileLibV4, line 2108
-        resetCooldownFlag() // library marker kkossev.deviceProfileLibV4, line 2109
-
-        // Extract version and timestamp metadata // library marker kkossev.deviceProfileLibV4, line 2111
-        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2112
-        state.profilesV4['version'] = parsed?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2113
-        state.profilesV4['timestamp'] = parsed?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2114
-        logDebug "loadProfilesFromJSON: JSON version=${state.profilesV4['version']}, timestamp=${state.profilesV4['timestamp']}" // library marker kkossev.deviceProfileLibV4, line 2115
-
-        // !!!!!!!!!!!!!!!!!!!!!!! // library marker kkossev.deviceProfileLibV4, line 2117
-        // Populate g_deviceProfilesV4 // library marker kkossev.deviceProfileLibV4, line 2118
-        if (g_deviceProfilesV4 == null) { g_deviceProfilesV4 = [:] }   // initialize if null // library marker kkossev.deviceProfileLibV4, line 2119
-        else { g_deviceProfilesV4.clear() }                             // clear existing entries if any // library marker kkossev.deviceProfileLibV4, line 2120
-        g_deviceProfilesV4.putAll(dp as Map) // library marker kkossev.deviceProfileLibV4, line 2121
-        logDebug "loadProfilesFromJSON: g_deviceProfilesV4 populated with ${g_deviceProfilesV4.size()} profiles" // library marker kkossev.deviceProfileLibV4, line 2122
-
-        // Populate g_deviceFingerprintsV4 using bulk assignment for better performance // library marker kkossev.deviceProfileLibV4, line 2124
-        // Use fingerprintIt() logic to reconstruct complete fingerprint data // library marker kkossev.deviceProfileLibV4, line 2125
-        Map localFingerprints = [:] // library marker kkossev.deviceProfileLibV4, line 2126
-
-        g_deviceProfilesV4.each { profileKey, profileMap -> // library marker kkossev.deviceProfileLibV4, line 2128
-            // Reconstruct complete fingerprint Maps and pre-compute strings // library marker kkossev.deviceProfileLibV4, line 2129
-            List<Map> reconstructedFingerprints = [] // library marker kkossev.deviceProfileLibV4, line 2130
-            List<String> computedFingerprintStrings = [] // library marker kkossev.deviceProfileLibV4, line 2131
-
-            if (profileMap.fingerprints != null) { // library marker kkossev.deviceProfileLibV4, line 2133
-                profileMap.fingerprints.each { fingerprint -> // library marker kkossev.deviceProfileLibV4, line 2134
-                    // Reconstruct complete fingerprint using fingerprintIt logic // library marker kkossev.deviceProfileLibV4, line 2135
-                    Map reconstructedFingerprint = reconstructFingerprint(profileMap, fingerprint) // library marker kkossev.deviceProfileLibV4, line 2136
-                    reconstructedFingerprints.add(reconstructedFingerprint) // library marker kkossev.deviceProfileLibV4, line 2137
-
-                    // Also create formatted string for debugging // library marker kkossev.deviceProfileLibV4, line 2139
-                    String fpString = fingerprintIt(profileMap, fingerprint) // library marker kkossev.deviceProfileLibV4, line 2140
-                    if (fpString && fpString != 'profileMap is null' && fpString != 'fingerprint is null') { // library marker kkossev.deviceProfileLibV4, line 2141
-                        computedFingerprintStrings.add(fpString) // library marker kkossev.deviceProfileLibV4, line 2142
-                    } // library marker kkossev.deviceProfileLibV4, line 2143
-                } // library marker kkossev.deviceProfileLibV4, line 2144
-            } // library marker kkossev.deviceProfileLibV4, line 2145
-
-            localFingerprints[profileKey] = [ // library marker kkossev.deviceProfileLibV4, line 2147
-                description: profileMap.description ?: '', // library marker kkossev.deviceProfileLibV4, line 2148
-                fingerprints: reconstructedFingerprints, // Use reconstructed complete fingerprints // library marker kkossev.deviceProfileLibV4, line 2149
-                computedFingerprints: computedFingerprintStrings // library marker kkossev.deviceProfileLibV4, line 2150
-            ] // library marker kkossev.deviceProfileLibV4, line 2151
-        } // library marker kkossev.deviceProfileLibV4, line 2152
-        if (g_deviceFingerprintsV4 == null) { g_deviceFingerprintsV4 = [:] }   // initialize if null // library marker kkossev.deviceProfileLibV4, line 2153
-        else { g_deviceFingerprintsV4.clear() }                             // clear existing entries if any // library marker kkossev.deviceProfileLibV4, line 2154
-        g_deviceFingerprintsV4.putAll(localFingerprints) // library marker kkossev.deviceProfileLibV4, line 2155
-        logDebug "loadProfilesFromJSON: g_deviceFingerprintsV4 populated with ${g_deviceFingerprintsV4.size()} entries" // library marker kkossev.deviceProfileLibV4, line 2156
-
-        // Count total computed fingerprint strings // library marker kkossev.deviceProfileLibV4, line 2158
-        int totalComputedFingerprints = 0 // library marker kkossev.deviceProfileLibV4, line 2159
-        localFingerprints.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 2160
-            totalComputedFingerprints += value.computedFingerprints?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 2161
-        } // library marker kkossev.deviceProfileLibV4, line 2162
-
-        // NOTE: g_profilesLoaded flag is managed by ensureProfilesLoaded(), not here // library marker kkossev.deviceProfileLibV4, line 2164
-        // This keeps loadProfilesFromJSON() as a pure function // library marker kkossev.deviceProfileLibV4, line 2165
-        long endTime = now() // library marker kkossev.deviceProfileLibV4, line 2166
-        long executionTime = endTime - startTime // library marker kkossev.deviceProfileLibV4, line 2167
-
-        logDebug "loadProfilesFromJSON: loaded ${g_deviceProfilesV4.size()} profiles: ${g_deviceProfilesV4.keySet()}" // library marker kkossev.deviceProfileLibV4, line 2169
-        logDebug "loadProfilesFromJSON: populated ${g_deviceFingerprintsV4.size()} fingerprint entries" // library marker kkossev.deviceProfileLibV4, line 2170
-        logDebug "loadProfilesFromJSON: pre-computed ${totalComputedFingerprints} fingerprint strings" // library marker kkossev.deviceProfileLibV4, line 2171
-        logDebug "loadProfilesFromJSON: execution time: ${executionTime}ms" // library marker kkossev.deviceProfileLibV4, line 2172
-        return true // library marker kkossev.deviceProfileLibV4, line 2173
-
-    } catch (Exception e) { // library marker kkossev.deviceProfileLibV4, line 2175
-        long endTime = now() // library marker kkossev.deviceProfileLibV4, line 2176
-        long executionTime = endTime - startTime // library marker kkossev.deviceProfileLibV4, line 2177
-        logError "loadProfilesFromJSON exception: error converting JSON: ${e.message} (execution time: ${executionTime}ms)" // library marker kkossev.deviceProfileLibV4, line 2178
-        startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2179
-        return false // library marker kkossev.deviceProfileLibV4, line 2180
-    } // library marker kkossev.deviceProfileLibV4, line 2181
-} // library marker kkossev.deviceProfileLibV4, line 2182
-
-
-void startCooldownTimer() { // library marker kkossev.deviceProfileLibV4, line 2185
-    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 2186
-        return // library marker kkossev.deviceProfileLibV4, line 2187
-    } // library marker kkossev.deviceProfileLibV4, line 2188
-    g_loadProfilesCooldownUntil = now() + LOAD_PROFILES_COOLDOWN_MS // library marker kkossev.deviceProfileLibV4, line 2189
-    runInMillis(LOAD_PROFILES_COOLDOWN_MS, resetCooldownFlag, [overwrite: true]) // library marker kkossev.deviceProfileLibV4, line 2190
-    logWarn "startCooldownTimer: starting cooldown timer for ${LOAD_PROFILES_COOLDOWN_MS} ms to prevent multiple profile loading attempts" // library marker kkossev.deviceProfileLibV4, line 2191
-} // library marker kkossev.deviceProfileLibV4, line 2192
-
-void resetCooldownFlag() { // library marker kkossev.deviceProfileLibV4, line 2194
-    g_loadProfilesCooldownUntil = 0L // library marker kkossev.deviceProfileLibV4, line 2195
-    logDebug "resetCooldownFlag: cooldown period ended, can attempt profile loading again" // library marker kkossev.deviceProfileLibV4, line 2196
-} // library marker kkossev.deviceProfileLibV4, line 2197
-
-boolean isInCooldown() { // library marker kkossev.deviceProfileLibV4, line 2199
-    return now() < g_loadProfilesCooldownUntil // library marker kkossev.deviceProfileLibV4, line 2200
-} // library marker kkossev.deviceProfileLibV4, line 2201
-
-
-
-/** // library marker kkossev.deviceProfileLibV4, line 2205
- * Ensures that device profiles are loaded with thread-safe lazy loading // library marker kkossev.deviceProfileLibV4, line 2206
- * This is the main function that should be called before accessing g_deviceProfilesV4 // library marker kkossev.deviceProfileLibV4, line 2207
- * @return true if profiles are loaded successfully, false otherwise // library marker kkossev.deviceProfileLibV4, line 2208
- */ // library marker kkossev.deviceProfileLibV4, line 2209
-private boolean ensureProfilesLoaded() { // library marker kkossev.deviceProfileLibV4, line 2210
-    // Fast path: already loaded // library marker kkossev.deviceProfileLibV4, line 2211
-//    if (!g_deviceProfilesV4.isEmpty() && g_profilesLoaded) { // library marker kkossev.deviceProfileLibV4, line 2212
-    if (g_profilesLoaded && !g_currentProfilesV4?.isEmpty()) {       // !!!!!!!!!!!!!!!!!!!!!!!! TODO - check !!!!!!!!!!!!!!!!!!!!!!!!!! // library marker kkossev.deviceProfileLibV4, line 2213
-        return true // library marker kkossev.deviceProfileLibV4, line 2214
-    } // library marker kkossev.deviceProfileLibV4, line 2215
-    if (state.profilesV4 == null) { state.profilesV4 = [:] }   // initialize state variable if not present // library marker kkossev.deviceProfileLibV4, line 2216
-    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 2217
-        state.profilesV4['cooldownSkipsCtr'] = (state.profilesV4['cooldownSkipsCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2218
-        logDebug "ensureProfilesLoaded: in cooldown period, skipping profile load attempt" // library marker kkossev.deviceProfileLibV4, line 2219
-        return false // library marker kkossev.deviceProfileLibV4, line 2220
-    } // library marker kkossev.deviceProfileLibV4, line 2221
-    // Check if another thread is already loading // library marker kkossev.deviceProfileLibV4, line 2222
-    if (g_profilesLoading) { // library marker kkossev.deviceProfileLibV4, line 2223
-        // Wait briefly for other thread to finish // library marker kkossev.deviceProfileLibV4, line 2224
-        for (int i = 0; i < 10; i++) { // library marker kkossev.deviceProfileLibV4, line 2225
-            state.profilesV4['waitForOtherThreadCtr'] = (state.profilesV4['waitForOtherThreadCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2226
-            logInfo "ensureProfilesLoaded: waiting <b>100ms</b> for other thread to finish loading... try ${i+1}/10" // library marker kkossev.deviceProfileLibV4, line 2227
-            pauseExecution(100) // library marker kkossev.deviceProfileLibV4, line 2228
-            if (g_profilesLoaded && !g_deviceProfilesV4?.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2229
-                sendInfoEvent "ensureProfilesLoaded: other thread finished loading" // library marker kkossev.deviceProfileLibV4, line 2230
-                return true // library marker kkossev.deviceProfileLibV4, line 2231
-            } // library marker kkossev.deviceProfileLibV4, line 2232
-        } // library marker kkossev.deviceProfileLibV4, line 2233
-        // If still loading after wait, return false - don't interfere with other thread // library marker kkossev.deviceProfileLibV4, line 2234
-        sendInfoEvent "ensureProfilesLoaded: timeout waiting for other thread, giving up!" // library marker kkossev.deviceProfileLibV4, line 2235
-        state.profilesV4['waitForOtherThreadTimeouts'] = (state.profilesV4['waitForOtherThreadTimeouts'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2236
-        return false // library marker kkossev.deviceProfileLibV4, line 2237
-    } // library marker kkossev.deviceProfileLibV4, line 2238
-
-    // Acquire loading lock // library marker kkossev.deviceProfileLibV4, line 2240
-    g_profilesLoading = true // library marker kkossev.deviceProfileLibV4, line 2241
-    try { // library marker kkossev.deviceProfileLibV4, line 2242
-        // Double-check after acquiring lock // library marker kkossev.deviceProfileLibV4, line 2243
-        Boolean isEmpty = (g_deviceProfilesV4 == null) ? true : g_deviceProfilesV4?.isEmpty() // library marker kkossev.deviceProfileLibV4, line 2244
-        if (isEmpty || !g_profilesLoaded) { // library marker kkossev.deviceProfileLibV4, line 2245
-            state.profilesV4['loadProfilesCtr'] = (state.profilesV4['loadProfilesCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2246
-            logDebug "ensureProfilesLoaded: loading device profiles...(isEmpty=${isEmpty}, g_profilesLoaded=${g_profilesLoaded})" // library marker kkossev.deviceProfileLibV4, line 2247
-            boolean result = loadProfilesFromJSON() // library marker kkossev.deviceProfileLibV4, line 2248
-            if (result) { // library marker kkossev.deviceProfileLibV4, line 2249
-                g_profilesLoaded = true // library marker kkossev.deviceProfileLibV4, line 2250
-                String version = state.profilesV4?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2251
-                String timestamp = state.profilesV4?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2252
-                sendInfoEvent "Successfully loaded ${g_deviceProfilesV4.size()} deviceProfilesV4 profiles (version: ${version}, timestamp: ${timestamp})  ⚠️ Refresh this page to see updated profiles in the dropdown!" // library marker kkossev.deviceProfileLibV4, line 2253
-            } else { // library marker kkossev.deviceProfileLibV4, line 2254
-                sendInfoEvent "ensureProfilesLoaded: failed to load device profiles (loadProfilesFromJSON() failed)" // library marker kkossev.deviceProfileLibV4, line 2255
-                startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2256
-            } // library marker kkossev.deviceProfileLibV4, line 2257
-            g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 2258
-
-            // State-based persistence: Check if we should auto-load custom profiles // library marker kkossev.deviceProfileLibV4, line 2260
-            String lastSource = state.profilesV4?.get('lastJSONSource') // library marker kkossev.deviceProfileLibV4, line 2261
-            String customFilename = state.profilesV4?.get('customJSONFilename') // library marker kkossev.deviceProfileLibV4, line 2262
-            String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2263
-
-            if (result && lastSource == 'custom' && customFilename != null && dni) { // library marker kkossev.deviceProfileLibV4, line 2265
-                logDebug "ensureProfilesLoaded: lastJSONSource is 'custom', attempting to load ${customFilename} for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 2266
-                boolean customResult = loadCustomProfilesForDevice(dni, customFilename) // library marker kkossev.deviceProfileLibV4, line 2267
-                if (!customResult) { // library marker kkossev.deviceProfileLibV4, line 2268
-                    logWarn "ensureProfilesLoaded: failed to auto-load custom profiles from '${customFilename}', device will use standard profiles" // library marker kkossev.deviceProfileLibV4, line 2269
-                    // Don't fail - standard profiles are still loaded and valid // library marker kkossev.deviceProfileLibV4, line 2270
-                } // library marker kkossev.deviceProfileLibV4, line 2271
-            } else if (result && lastSource == 'standard') { // library marker kkossev.deviceProfileLibV4, line 2272
-                logDebug "ensureProfilesLoaded: lastJSONSource is 'standard', using standard profiles" // library marker kkossev.deviceProfileLibV4, line 2273
-            } // library marker kkossev.deviceProfileLibV4, line 2274
-
-            return result  // Return true if standard profiles loaded, even if custom failed // library marker kkossev.deviceProfileLibV4, line 2276
-        } // library marker kkossev.deviceProfileLibV4, line 2277
-
-        return true // library marker kkossev.deviceProfileLibV4, line 2279
-    } finally { // library marker kkossev.deviceProfileLibV4, line 2280
-        g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 2281
-    } // library marker kkossev.deviceProfileLibV4, line 2282
-} // library marker kkossev.deviceProfileLibV4, line 2283
-
-/** // library marker kkossev.deviceProfileLibV4, line 2285
- * Downloads and loads STANDARD device profiles from GitHub // library marker kkossev.deviceProfileLibV4, line 2286
- * Saves to local storage and remembers this choice after reboot // library marker kkossev.deviceProfileLibV4, line 2287
- */ // library marker kkossev.deviceProfileLibV4, line 2288
-void loadStandardProfilesFromGitHub() { // library marker kkossev.deviceProfileLibV4, line 2289
-    logInfo "loadStandardProfilesFromGitHub: downloading and loading STANDARD profiles from GitHub" // library marker kkossev.deviceProfileLibV4, line 2290
-
-    // Download from GitHub and save to local storage // library marker kkossev.deviceProfileLibV4, line 2292
-    downloadFromGitHubAndSaveToHE(defaultGitHubURL) // library marker kkossev.deviceProfileLibV4, line 2293
-
-    // downloadFromGitHubAndSaveToHE() already loads the profiles directly from the downloaded content when // library marker kkossev.deviceProfileLibV4, line 2295
-    // it succeeds - only fall back to re-reading them from local storage if that direct load didn't happen // library marker kkossev.deviceProfileLibV4, line 2296
-    // (e.g. the download itself failed). // library marker kkossev.deviceProfileLibV4, line 2297
-    boolean result = g_profilesLoaded && !g_deviceProfilesV4?.isEmpty() // library marker kkossev.deviceProfileLibV4, line 2298
-    if (!result) { // library marker kkossev.deviceProfileLibV4, line 2299
-        clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2300
-        result = ensureProfilesLoaded() // library marker kkossev.deviceProfileLibV4, line 2301
-    } // library marker kkossev.deviceProfileLibV4, line 2302
-
-    if (result) { // library marker kkossev.deviceProfileLibV4, line 2304
-        // Remember this choice - user explicitly chose standard profiles // library marker kkossev.deviceProfileLibV4, line 2305
-        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2306
-        state.profilesV4['lastJSONSource'] = 'standard' // library marker kkossev.deviceProfileLibV4, line 2307
-        state.profilesV4.remove('customJSONFilename')  // Clear custom filename // library marker kkossev.deviceProfileLibV4, line 2308
-        state.profilesV4.remove('customFilename')       // Remove legacy key from older versions // library marker kkossev.deviceProfileLibV4, line 2309
-
-        // Clear any custom profiles for this device // library marker kkossev.deviceProfileLibV4, line 2311
-        String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2312
-        if (dni && g_customProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 2313
-            g_customProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 2314
-            clearCustomJSONAttribute() // library marker kkossev.deviceProfileLibV4, line 2315
-        } // library marker kkossev.deviceProfileLibV4, line 2316
-
-        // Retry profile detection if this device was previously stuck at UNKNOWN - the newly (re)loaded // library marker kkossev.deviceProfileLibV4, line 2318
-        // profiles may now contain a matching fingerprint that wasn't available on the last attempt // library marker kkossev.deviceProfileLibV4, line 2319
-        if (shouldDetectDeviceProfile()) { setDeviceNameAndProfile() } // library marker kkossev.deviceProfileLibV4, line 2320
-        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 2321
-
-        // Update deviceProfileFile attribute to show currently loaded file // library marker kkossev.deviceProfileLibV4, line 2323
-        sendEvent(name: 'deviceProfileFile', value: DEFAULT_PROFILES_FILENAME, type: 'digital') // library marker kkossev.deviceProfileLibV4, line 2324
-
-        String version = state.profilesV4?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2326
-        String timestamp = state.profilesV4?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2327
-        logInfo "✅ Successfully loaded STANDARD profiles from GitHub (version: ${version}, timestamp: ${timestamp})" // library marker kkossev.deviceProfileLibV4, line 2328
-        sendInfoEvent "Standard profiles loaded from GitHub. Press F5 to refresh the page." // library marker kkossev.deviceProfileLibV4, line 2329
-    } else { // library marker kkossev.deviceProfileLibV4, line 2330
-        sendInfoEvent "❌ Failed to download standard profiles from GitHub" // library marker kkossev.deviceProfileLibV4, line 2331
-    } // library marker kkossev.deviceProfileLibV4, line 2332
-} // library marker kkossev.deviceProfileLibV4, line 2333
-
-// Backward compatibility - redirect old command to new one // library marker kkossev.deviceProfileLibV4, line 2335
-void updateFromGitHub() { // library marker kkossev.deviceProfileLibV4, line 2336
-    logDebug "updateFromGitHub: redirecting to loadStandardProfilesFromGitHub()" // library marker kkossev.deviceProfileLibV4, line 2337
-    loadStandardProfilesFromGitHub() // library marker kkossev.deviceProfileLibV4, line 2338
-} // library marker kkossev.deviceProfileLibV4, line 2339
-
-/** // library marker kkossev.deviceProfileLibV4, line 2341
- * Reloads STANDARD device profiles from Hubitat local storage // library marker kkossev.deviceProfileLibV4, line 2342
- * Use after manual edits to the local standard JSON file // library marker kkossev.deviceProfileLibV4, line 2343
- * Remembers this choice after reboot // library marker kkossev.deviceProfileLibV4, line 2344
- */ // library marker kkossev.deviceProfileLibV4, line 2345
-void loadStandardProfilesFromLocalStorage() { // library marker kkossev.deviceProfileLibV4, line 2346
-    logInfo "loadStandardProfilesFromLocalStorage: reloading STANDARD device profiles from Hubitat local storage (${DEFAULT_PROFILES_FILENAME})" // library marker kkossev.deviceProfileLibV4, line 2347
-
-    // Clear all cached profiles // library marker kkossev.deviceProfileLibV4, line 2349
-    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2350
-
-    // Load standard profiles from local storage // library marker kkossev.deviceProfileLibV4, line 2352
-    boolean result = ensureProfilesLoaded() // library marker kkossev.deviceProfileLibV4, line 2353
-
-    if (result) { // library marker kkossev.deviceProfileLibV4, line 2355
-        // Remember this choice - user explicitly chose standard profiles // library marker kkossev.deviceProfileLibV4, line 2356
-        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2357
-        state.profilesV4['lastJSONSource'] = 'standard' // library marker kkossev.deviceProfileLibV4, line 2358
-        state.profilesV4.remove('customJSONFilename')  // Clear custom filename // library marker kkossev.deviceProfileLibV4, line 2359
-        state.profilesV4.remove('customFilename')       // Remove legacy key from older versions // library marker kkossev.deviceProfileLibV4, line 2360
-
-        // Clear any custom profiles for this device // library marker kkossev.deviceProfileLibV4, line 2362
-        String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2363
-        if (dni && g_customProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 2364
-            g_customProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 2365
-            clearCustomJSONAttribute() // library marker kkossev.deviceProfileLibV4, line 2366
-        } // library marker kkossev.deviceProfileLibV4, line 2367
-
-        // Retry profile detection if this device was previously stuck at UNKNOWN - the newly (re)loaded // library marker kkossev.deviceProfileLibV4, line 2369
-        // profiles may now contain a matching fingerprint that wasn't available on the last attempt // library marker kkossev.deviceProfileLibV4, line 2370
-        if (shouldDetectDeviceProfile()) { setDeviceNameAndProfile() } // library marker kkossev.deviceProfileLibV4, line 2371
-        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 2372
-
-        // Update deviceProfileFile attribute to show currently loaded file // library marker kkossev.deviceProfileLibV4, line 2374
-        sendEvent(name: 'deviceProfileFile', value: DEFAULT_PROFILES_FILENAME, type: 'digital') // library marker kkossev.deviceProfileLibV4, line 2375
-
-        String version = state.profilesV4?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2377
-        String timestamp = state.profilesV4?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2378
-        logInfo "✅ Successfully loaded STANDARD profiles (version: ${version}, timestamp: ${timestamp})" // library marker kkossev.deviceProfileLibV4, line 2379
-        sendInfoEvent "Standard profiles loaded from ${DEFAULT_PROFILES_FILENAME}. Press F5 to refresh the page." // library marker kkossev.deviceProfileLibV4, line 2380
-    } else { // library marker kkossev.deviceProfileLibV4, line 2381
-        sendInfoEvent "❌ Failed to reload standard device profiles from local storage" // library marker kkossev.deviceProfileLibV4, line 2382
-    } // library marker kkossev.deviceProfileLibV4, line 2383
-} // library marker kkossev.deviceProfileLibV4, line 2384
-
-// Backward compatibility - redirect old command to new one // library marker kkossev.deviceProfileLibV4, line 2386
-void updateFromLocalStorage() { // library marker kkossev.deviceProfileLibV4, line 2387
-    logDebug "updateFromLocalStorage: redirecting to loadStandardProfilesFromLocalStorage()" // library marker kkossev.deviceProfileLibV4, line 2388
-    loadStandardProfilesFromLocalStorage() // library marker kkossev.deviceProfileLibV4, line 2389
-} // library marker kkossev.deviceProfileLibV4, line 2390
-
-// Backward compatibility alias // library marker kkossev.deviceProfileLibV4, line 2392
-void loadStandardProfiles() { // library marker kkossev.deviceProfileLibV4, line 2393
-    logDebug "loadStandardProfiles: redirecting to loadStandardProfilesFromLocalStorage()" // library marker kkossev.deviceProfileLibV4, line 2394
-    loadStandardProfilesFromLocalStorage() // library marker kkossev.deviceProfileLibV4, line 2395
-} // library marker kkossev.deviceProfileLibV4, line 2396
-
-/** // library marker kkossev.deviceProfileLibV4, line 2398
- * Loads CUSTOM device profiles from a specific JSON file on Hubitat local storage // library marker kkossev.deviceProfileLibV4, line 2399
- * Remembers this choice after reboot via state persistence // library marker kkossev.deviceProfileLibV4, line 2400
- * @param filename Custom JSON filename (e.g., "deviceProfilesV4_custom.json") // library marker kkossev.deviceProfileLibV4, line 2401
- */ // library marker kkossev.deviceProfileLibV4, line 2402
-void loadUserCustomProfilesFromLocalStorage(String filename) { // library marker kkossev.deviceProfileLibV4, line 2403
-    String trimmedFilename = filename?.trim() ?: "" // library marker kkossev.deviceProfileLibV4, line 2404
-
-    // If filename is empty, check the deviceProfileFile attribute // library marker kkossev.deviceProfileLibV4, line 2406
-    if (trimmedFilename.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2407
-        String attrValue = device.currentValue('deviceProfileFile') // library marker kkossev.deviceProfileLibV4, line 2408
-        if (attrValue != null && !attrValue.isEmpty() && attrValue != DEFAULT_PROFILES_FILENAME) { // library marker kkossev.deviceProfileLibV4, line 2409
-            logInfo "loadUserCustomProfilesFromLocalStorage: using deviceProfileFile attribute value: ${attrValue}" // library marker kkossev.deviceProfileLibV4, line 2410
-            trimmedFilename = attrValue // library marker kkossev.deviceProfileLibV4, line 2411
-        } else { // library marker kkossev.deviceProfileLibV4, line 2412
-            logWarn "loadUserCustomProfilesFromLocalStorage: filename parameter is required and deviceProfileFile attribute is empty or default" // library marker kkossev.deviceProfileLibV4, line 2413
-            sendInfoEvent "❌ Custom JSON filename is required" // library marker kkossev.deviceProfileLibV4, line 2414
-            return // library marker kkossev.deviceProfileLibV4, line 2415
-        } // library marker kkossev.deviceProfileLibV4, line 2416
-    } // library marker kkossev.deviceProfileLibV4, line 2417
-    logInfo "loadUserCustomProfilesFromLocalStorage: loading CUSTOM device profiles from ${trimmedFilename}" // library marker kkossev.deviceProfileLibV4, line 2418
-
-    // Clear all cached profiles first // library marker kkossev.deviceProfileLibV4, line 2420
-    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2421
-
-    // First ensure standard profiles are loaded (needed for fallback) // library marker kkossev.deviceProfileLibV4, line 2423
-    boolean standardResult = ensureProfilesLoaded() // library marker kkossev.deviceProfileLibV4, line 2424
-
-    if (!standardResult) { // library marker kkossev.deviceProfileLibV4, line 2426
-        sendInfoEvent "❌ Failed to load standard profiles - cannot proceed with custom profiles" // library marker kkossev.deviceProfileLibV4, line 2427
-        return // library marker kkossev.deviceProfileLibV4, line 2428
-    } // library marker kkossev.deviceProfileLibV4, line 2429
-
-    // Load custom profiles for this device // library marker kkossev.deviceProfileLibV4, line 2431
-    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2432
-    if (!dni) { // library marker kkossev.deviceProfileLibV4, line 2433
-        logWarn "loadCustomProfiles: device DNI is null" // library marker kkossev.deviceProfileLibV4, line 2434
-        sendInfoEvent "❌ Device DNI is null - cannot load custom profiles" // library marker kkossev.deviceProfileLibV4, line 2435
-        return // library marker kkossev.deviceProfileLibV4, line 2436
-    } // library marker kkossev.deviceProfileLibV4, line 2437
-
-    boolean customResult = loadCustomProfilesForDevice(dni, trimmedFilename) // library marker kkossev.deviceProfileLibV4, line 2439
-
-    if (customResult) { // library marker kkossev.deviceProfileLibV4, line 2441
-        // Remember this choice - user explicitly chose custom profiles // library marker kkossev.deviceProfileLibV4, line 2442
-        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2443
-        state.profilesV4['lastJSONSource'] = 'custom' // library marker kkossev.deviceProfileLibV4, line 2444
-        state.profilesV4['customJSONFilename'] = trimmedFilename // library marker kkossev.deviceProfileLibV4, line 2445
-
-        // Retry profile detection if this device was previously stuck at UNKNOWN - the newly loaded // library marker kkossev.deviceProfileLibV4, line 2447
-        // custom profile may now contain a matching fingerprint that wasn't available on the last attempt // library marker kkossev.deviceProfileLibV4, line 2448
-        if (shouldDetectDeviceProfile()) { setDeviceNameAndProfile() } // library marker kkossev.deviceProfileLibV4, line 2449
-
-        // Reload current profile with custom data // library marker kkossev.deviceProfileLibV4, line 2451
-        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 2452
-
-        // Update deviceProfileFile attribute to show currently loaded custom file // library marker kkossev.deviceProfileLibV4, line 2454
-        sendEvent(name: 'deviceProfileFile', value: trimmedFilename, type: 'digital') // library marker kkossev.deviceProfileLibV4, line 2455
-
-        String version = state.profilesV4?.customVersion ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2457
-        String timestamp = state.profilesV4?.customTimestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2458
-        int count = state.profilesV4?.customProfileCount ?: 0 // library marker kkossev.deviceProfileLibV4, line 2459
-        logInfo "✅ Successfully loaded CUSTOM profiles from ${trimmedFilename} (version: ${version}, timestamp: ${timestamp}, profiles: ${count})" // library marker kkossev.deviceProfileLibV4, line 2460
-        sendInfoEvent "Custom profiles loaded from ${trimmedFilename}. Press F5 to refresh the page." // library marker kkossev.deviceProfileLibV4, line 2461
-    } else { // library marker kkossev.deviceProfileLibV4, line 2462
-        sendInfoEvent "❌ Failed to load custom profiles from ${trimmedFilename}" // library marker kkossev.deviceProfileLibV4, line 2463
-    } // library marker kkossev.deviceProfileLibV4, line 2464
-} // library marker kkossev.deviceProfileLibV4, line 2465
-
-
-
-// updateFromGitHub command - download JSON profiles from GitHub and store to Hubitat local storage // library marker kkossev.deviceProfileLibV4, line 2469
-void downloadFromGitHubAndSaveToHE(String url) { // library marker kkossev.deviceProfileLibV4, line 2470
-    if (state.gitHubV4 == null) { state.gitHubV4 = [:] }    // (BUGS.md B11) the httpGet response closure writes into it - an NPE there is swallowed by the outer catch and the download is silently discarded // library marker kkossev.deviceProfileLibV4, line 2471
-    long startTime = now() // library marker kkossev.deviceProfileLibV4, line 2472
-    String gitHubUrl = url // library marker kkossev.deviceProfileLibV4, line 2473
-    String fileName = DEFAULT_PROFILES_FILENAME // library marker kkossev.deviceProfileLibV4, line 2474
-
-    // If URL is provided, try to extract filename from it // library marker kkossev.deviceProfileLibV4, line 2476
-    if (url?.trim()) { // library marker kkossev.deviceProfileLibV4, line 2477
-        try { // library marker kkossev.deviceProfileLibV4, line 2478
-            String urlPath = gitHubUrl.split('/').last() // library marker kkossev.deviceProfileLibV4, line 2479
-            if (urlPath.toLowerCase().endsWith('.json')) { // library marker kkossev.deviceProfileLibV4, line 2480
-                fileName = urlPath // library marker kkossev.deviceProfileLibV4, line 2481
-            } // library marker kkossev.deviceProfileLibV4, line 2482
-        } catch (Exception e) { } // library marker kkossev.deviceProfileLibV4, line 2483
-    } // library marker kkossev.deviceProfileLibV4, line 2484
-    logInfo "updateFromGitHub: downloading ${fileName} from ${gitHubUrl}" // library marker kkossev.deviceProfileLibV4, line 2485
-    try { // library marker kkossev.deviceProfileLibV4, line 2486
-        // Download JSON content from GitHub // library marker kkossev.deviceProfileLibV4, line 2487
-        long downloadStartTime = now() // library marker kkossev.deviceProfileLibV4, line 2488
-        def params = [ // library marker kkossev.deviceProfileLibV4, line 2489
-            uri: gitHubUrl, // library marker kkossev.deviceProfileLibV4, line 2490
-            //textParser: true  // This is the key! Same as working readFile method // library marker kkossev.deviceProfileLibV4, line 2491
-            // Bounded timeout: this download can run while holding the device's singleThreaded semaphore; // library marker kkossev.deviceProfileLibV4, line 2492
-            // a hub without internet access would otherwise hang here until the platform's 120s semaphore // library marker kkossev.deviceProfileLibV4, line 2493
-            // limit kills every queued method on this device. // library marker kkossev.deviceProfileLibV4, line 2494
-            timeout: 30, // library marker kkossev.deviceProfileLibV4, line 2495
-        ] // library marker kkossev.deviceProfileLibV4, line 2496
-
-        // Hubitat 2.1.8+: ignore SSL cert/hostname validation issues for HTTPS profile downloads. // library marker kkossev.deviceProfileLibV4, line 2498
-        if ((gitHubUrl ?: '').toLowerCase().startsWith('https://')) { // library marker kkossev.deviceProfileLibV4, line 2499
-            params.ignoreSSLIssues = true // library marker kkossev.deviceProfileLibV4, line 2500
-            logDebug "downloadFromGitHubAndSaveToHE: using ignoreSSLIssues=true for HTTPS profile download" // library marker kkossev.deviceProfileLibV4, line 2501
-        } // library marker kkossev.deviceProfileLibV4, line 2502
-
-        logDebug "updateFromGitHub: HTTP params: ${params}" // library marker kkossev.deviceProfileLibV4, line 2504
-
-        httpGet(params) { resp -> // library marker kkossev.deviceProfileLibV4, line 2506
-            logDebug "updateFromGitHub: Response status: ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2507
-            state.gitHubV4['httpGetCallsCtr'] = (state.gitHubV4['httpGetCallsCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2508
-            state.gitHubV4['httpGetLastStatus'] = resp?.status // library marker kkossev.deviceProfileLibV4, line 2509
-
-            if (resp?.status == 200 && resp?.data) { // library marker kkossev.deviceProfileLibV4, line 2511
-                // Fix StringReader issue - get actual text content without explicit class references // library marker kkossev.deviceProfileLibV4, line 2512
-                String jsonContent = "" // library marker kkossev.deviceProfileLibV4, line 2513
-                def responseData = resp.getData() // library marker kkossev.deviceProfileLibV4, line 2514
-
-                if (responseData instanceof String) { // library marker kkossev.deviceProfileLibV4, line 2516
-                    jsonContent = responseData // library marker kkossev.deviceProfileLibV4, line 2517
-                } else if (responseData?.hasProperty('text')) { // library marker kkossev.deviceProfileLibV4, line 2518
-                    // Handle StringReader without explicit class reference // library marker kkossev.deviceProfileLibV4, line 2519
-                    jsonContent = responseData.text // library marker kkossev.deviceProfileLibV4, line 2520
-                } else { // library marker kkossev.deviceProfileLibV4, line 2521
-                    jsonContent = responseData.toString() // library marker kkossev.deviceProfileLibV4, line 2522
-                } // library marker kkossev.deviceProfileLibV4, line 2523
-
-                long downloadEndTime = now() // library marker kkossev.deviceProfileLibV4, line 2525
-                long downloadDuration = downloadEndTime - downloadStartTime // library marker kkossev.deviceProfileLibV4, line 2526
-                //logInfo "updateFromGitHub: downloaded ${jsonContent.length()} characters" // library marker kkossev.deviceProfileLibV4, line 2527
-                //logDebug "updateFromGitHub: first 100 chars: ${jsonContent.take(100)}" // library marker kkossev.deviceProfileLibV4, line 2528
-                //logInfo "updateFromGitHub: Performance - Download: ${downloadDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2529
-                sendInfoEvent "Successfully downloaded ${fileName} from GitHub, ${jsonContent.length()} characters in ${downloadDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2530
-                state.gitHubV4['lastDownloadSize'] = jsonContent.length() // library marker kkossev.deviceProfileLibV4, line 2531
-                state.gitHubV4['lastDownloadTime'] = now() // library marker kkossev.deviceProfileLibV4, line 2532
-                state.gitHubV4['lastDownloadDuration'] = downloadDuration // library marker kkossev.deviceProfileLibV4, line 2533
-
-                // Validate it's actually JSON content // library marker kkossev.deviceProfileLibV4, line 2535
-                if (jsonContent.length() < 100 || !jsonContent.trim().startsWith("{")) { // library marker kkossev.deviceProfileLibV4, line 2536
-                    //logWarn "updateFromGitHub: ❌ Downloaded content doesn't appear to be valid JSON" // library marker kkossev.deviceProfileLibV4, line 2537
-                    logWarn "updateFromGitHub: Content preview: ${jsonContent.take(200)}" // library marker kkossev.deviceProfileLibV4, line 2538
-                    state.gitHubV4['lastDownloadError'] = "Invalid JSON" // library marker kkossev.deviceProfileLibV4, line 2539
-                    sendInfoEvent "updateFromGitHub: ❌ Downloaded content doesn't appear to be valid JSON" // library marker kkossev.deviceProfileLibV4, line 2540
-                    return // library marker kkossev.deviceProfileLibV4, line 2541
-                } // library marker kkossev.deviceProfileLibV4, line 2542
-                state.gitHubV4['lastDownloadError'] = null // library marker kkossev.deviceProfileLibV4, line 2543
-
-                // Parse and extract version/timestamp information for debugging // library marker kkossev.deviceProfileLibV4, line 2545
-                try { // library marker kkossev.deviceProfileLibV4, line 2546
-                    def jsonSlurper = new groovy.json.JsonSlurper() // library marker kkossev.deviceProfileLibV4, line 2547
-                    def parsedJson = jsonSlurper.parseText(jsonContent) // library marker kkossev.deviceProfileLibV4, line 2548
-
-                    def version = parsedJson?.version ?: "unknown" // library marker kkossev.deviceProfileLibV4, line 2550
-                    def timestamp = parsedJson?.timestamp ?: "unknown" // library marker kkossev.deviceProfileLibV4, line 2551
-                    def author = parsedJson?.author ?: "unknown" // library marker kkossev.deviceProfileLibV4, line 2552
-                    def profileCount = parsedJson?.deviceProfiles?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 2553
-
-                    logDebug "updateFromGitHub: JSON Metadata - Version: ${version}, Timestamp: ${timestamp}" // library marker kkossev.deviceProfileLibV4, line 2555
-                    logDebug "updateFromGitHub: JSON Metadata - Author: ${author}, Device Profiles: ${profileCount}" // library marker kkossev.deviceProfileLibV4, line 2556
-                    state.gitHubV4['lastDownloadVersion'] = version // library marker kkossev.deviceProfileLibV4, line 2557
-                    state.gitHubV4['lastDownloadTimestamp'] = timestamp // library marker kkossev.deviceProfileLibV4, line 2558
-
-                } catch (Exception jsonException) { // library marker kkossev.deviceProfileLibV4, line 2560
-                    logWarn "updateFromGitHub: Could not parse JSON metadata: ${jsonException.message}" // library marker kkossev.deviceProfileLibV4, line 2561
-                    state.gitHubV4['lastDownloadVersion'] = null // library marker kkossev.deviceProfileLibV4, line 2562
-                    state.gitHubV4['lastDownloadTimestamp'] = null // library marker kkossev.deviceProfileLibV4, line 2563
-                    sendInfoEvent "updateFromGitHub: ❌ Could not parse JSON metadata: ${jsonException.message}" // library marker kkossev.deviceProfileLibV4, line 2564
-                    return // library marker kkossev.deviceProfileLibV4, line 2565
-                } // library marker kkossev.deviceProfileLibV4, line 2566
-
-                // Store the content to Hubitat local storage using uploadHubFile // library marker kkossev.deviceProfileLibV4, line 2568
-                try { // library marker kkossev.deviceProfileLibV4, line 2569
-                    long uploadStartTime = now() // library marker kkossev.deviceProfileLibV4, line 2570
-                    // Use uploadHubFile to save content directly to local storage (correct API method) // library marker kkossev.deviceProfileLibV4, line 2571
-                    def fileBytes = jsonContent.getBytes("UTF-8") // library marker kkossev.deviceProfileLibV4, line 2572
-                    uploadHubFile(fileName, fileBytes)  // void method - no return value // library marker kkossev.deviceProfileLibV4, line 2573
-
-                    long uploadEndTime = now() // library marker kkossev.deviceProfileLibV4, line 2575
-                    long uploadDuration = uploadEndTime - uploadStartTime // library marker kkossev.deviceProfileLibV4, line 2576
-
-                    sendInfoEvent "updateFromGitHub: Successfully uploaded ${fileName} to Hubitat local storage, ${uploadDuration}ms, ${fileBytes.length} bytes" // library marker kkossev.deviceProfileLibV4, line 2578
-                    //logInfo "updateFromGitHub: File size: ${jsonContent.length()} characters" // library marker kkossev.deviceProfileLibV4, line 2579
-                    //logInfo "updateFromGitHub: Performance - Upload: ${uploadDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2580
-                    //sendInfoEvent "Successfully updated ${fileName} (${jsonContent.length()} characters) in Hubitat local storage" // library marker kkossev.deviceProfileLibV4, line 2581
-
-                    // Load the profiles directly from the content already in memory instead of reading the // library marker kkossev.deviceProfileLibV4, line 2583
-                    // file back from local storage over the network right after this HTTPS call - readFile() // library marker kkossev.deviceProfileLibV4, line 2584
-                    // uses a plain http:// httpGet, but chaining it immediately after an ignoreSSLIssues:true // library marker kkossev.deviceProfileLibV4, line 2585
-                    // HTTPS request has been observed to fail with PKIX certificate errors on some hubs. // library marker kkossev.deviceProfileLibV4, line 2586
-                    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2587
-                    if (loadProfilesFromJSONstring(jsonContent)) { // library marker kkossev.deviceProfileLibV4, line 2588
-                        g_profilesLoaded = true // library marker kkossev.deviceProfileLibV4, line 2589
-                        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2590
-                        state.profilesV4['lastUsedHeFile'] = fileName // library marker kkossev.deviceProfileLibV4, line 2591
-                    } else { // library marker kkossev.deviceProfileLibV4, line 2592
-                        logWarn "updateFromGitHub: loadProfilesFromJSONstring() failed on the downloaded content" // library marker kkossev.deviceProfileLibV4, line 2593
-                    } // library marker kkossev.deviceProfileLibV4, line 2594
-
-                    long endTime = now() // library marker kkossev.deviceProfileLibV4, line 2596
-                    long totalDuration = endTime - startTime // library marker kkossev.deviceProfileLibV4, line 2597
-                    logInfo "updateFromGitHub: Performance - Total: ${totalDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2598
-                } catch (Exception fileException) { // library marker kkossev.deviceProfileLibV4, line 2599
-                    logWarn "updateFromGitHub: ❌ Error saving file: ${fileException.message}" // library marker kkossev.deviceProfileLibV4, line 2600
-                    logDebug "updateFromGitHub: File save exception: ${fileException}" // library marker kkossev.deviceProfileLibV4, line 2601
-                    sendInfoEvent "Error saving file: ${fileException.message}" // library marker kkossev.deviceProfileLibV4, line 2602
-                    state.gitHubV4['lastDownloadError'] = "File save error" // library marker kkossev.deviceProfileLibV4, line 2603
-                } // library marker kkossev.deviceProfileLibV4, line 2604
-            } else { // library marker kkossev.deviceProfileLibV4, line 2605
-                logWarn "updateFromGitHub: ❌ Failed to download from GitHub. HTTP status: ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2606
-                state.gitHubV4['lastDownloadError'] = "HTTP status ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2607
-                sendInfoEvent "Failed to download from GitHub. HTTP status: ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2608
-            } // library marker kkossev.deviceProfileLibV4, line 2609
-        } // library marker kkossev.deviceProfileLibV4, line 2610
-
-    } catch (Exception e) { // library marker kkossev.deviceProfileLibV4, line 2612
-        if (state.gitHubV4 == null) { state.gitHubV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2613
-        state.gitHubV4['catchedExceptionsCtr'] = (state.gitHubV4['catchedExceptionsCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2614
-        state.gitHubV4['lastException'] = e.message // library marker kkossev.deviceProfileLibV4, line 2615
-        state.gitHubV4['lastExceptionTime'] = now() // library marker kkossev.deviceProfileLibV4, line 2616
-        logWarn "updateFromGitHub: ❌ Error: ${e.message}" // library marker kkossev.deviceProfileLibV4, line 2617
-        logDebug "updateFromGitHub: Full exception: ${e}" // library marker kkossev.deviceProfileLibV4, line 2618
-        sendInfoEvent "updateFromGitHub: ❌ Error: ${e.message}" // library marker kkossev.deviceProfileLibV4, line 2619
-    } // library marker kkossev.deviceProfileLibV4, line 2620
-} // library marker kkossev.deviceProfileLibV4, line 2621
-
-
+ * ver. 4.1.3  2026-12-26 kkossev  - (development branch) fixed the first manual Device Profile change being ignored after auto-detection; // library marker kkossev.deviceProfileLibV4, line 29
+ * // library marker kkossev.deviceProfileLibV4, line 30
+ *                                   TODO - updateStateUnknownDPs() from the earlier versions of 4 in 1 driver // library marker kkossev.deviceProfileLibV4, line 31
+ * // library marker kkossev.deviceProfileLibV4, line 32
+*/ // library marker kkossev.deviceProfileLibV4, line 33
+
+static String deviceProfileLibVersion()   { '4.1.3' } // library marker kkossev.deviceProfileLibV4, line 35
+static String deviceProfileLibStamp() { '2026/12/26 10:56 PM' } // library marker kkossev.deviceProfileLibV4, line 36
+import groovy.json.* // library marker kkossev.deviceProfileLibV4, line 37
+import groovy.transform.Field // library marker kkossev.deviceProfileLibV4, line 38
+import hubitat.zigbee.clusters.iaszone.ZoneStatus // library marker kkossev.deviceProfileLibV4, line 39
+import hubitat.zigbee.zcl.DataType // library marker kkossev.deviceProfileLibV4, line 40
+import java.util.concurrent.ConcurrentHashMap // library marker kkossev.deviceProfileLibV4, line 41
+
+import groovy.transform.CompileStatic // library marker kkossev.deviceProfileLibV4, line 43
+
+@Field static  Map g_deviceProfilesV4 = [:] // library marker kkossev.deviceProfileLibV4, line 45
+@Field static  boolean g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 46
+@Field static  boolean g_profilesLoaded = false // library marker kkossev.deviceProfileLibV4, line 47
+@Field static  Map g_deviceFingerprintsV4 = [:] // library marker kkossev.deviceProfileLibV4, line 48
+@Field static  Map g_currentProfilesV4 = [:]            // Key: device?.deviceNetworkId, Value: complete profile data // library marker kkossev.deviceProfileLibV4, line 49
+@Field static  Map g_customProfilesV4 = [:]             // Key: device?.deviceNetworkId, Value: custom profiles for THIS device only // library marker kkossev.deviceProfileLibV4, line 50
+@Field static  long g_loadProfilesCooldownUntil = 0L // library marker kkossev.deviceProfileLibV4, line 51
+@Field static  int LOAD_PROFILES_COOLDOWN_MS = 30000  // 30 seconds cooldown to prevent multiple profile loading within short time // library marker kkossev.deviceProfileLibV4, line 52
+
+
+metadata { // library marker kkossev.deviceProfileLibV4, line 55
+    // no capabilities // library marker kkossev.deviceProfileLibV4, line 56
+    attribute 'customJSON', 'string'        // Custom JSON profile filename (if loaded) // library marker kkossev.deviceProfileLibV4, line 57
+    /* // library marker kkossev.deviceProfileLibV4, line 58
+    // copy the following commands to the main driver, if needed // library marker kkossev.deviceProfileLibV4, line 59
+    command 'sendCommand', [ // library marker kkossev.deviceProfileLibV4, line 60
+        [name:'command', type: 'STRING', description: '▶️ Run one of the commands supported by this device profile • Leave empty to list the valid names in the log', constraints: ['STRING']], // library marker kkossev.deviceProfileLibV4, line 61
+        [name:'val',     type: 'STRING', description: 'Optional value, needed only by some commands', constraints: ['STRING']] // library marker kkossev.deviceProfileLibV4, line 62
+    ] // library marker kkossev.deviceProfileLibV4, line 63
+    command 'setPar', [ // library marker kkossev.deviceProfileLibV4, line 64
+            [name:'par', type: 'STRING', description: '🎛️ Set a device profile preference and write it to the device • Leave empty to list the valid parameter names in the log', constraints: ['STRING']], // library marker kkossev.deviceProfileLibV4, line 65
+            [name:'val', type: 'STRING', description: 'Leave empty to see the allowed range or values for that parameter', constraints: ['STRING']] // library marker kkossev.deviceProfileLibV4, line 66
+    ] // library marker kkossev.deviceProfileLibV4, line 67
+    */ // library marker kkossev.deviceProfileLibV4, line 68
+
+    preferences { // library marker kkossev.deviceProfileLibV4, line 70
+        if (device) { // library marker kkossev.deviceProfileLibV4, line 71
+            // itterate over DEVICE.preferences map and inputIt all // library marker kkossev.deviceProfileLibV4, line 72
+            if (DEVICE != null && DEVICE?.preferences != null && DEVICE?.preferences != [:] && DEVICE?.device?.isDepricated != true) { // library marker kkossev.deviceProfileLibV4, line 73
+                (DEVICE?.preferences).each { key, value -> // library marker kkossev.deviceProfileLibV4, line 74
+                    Map inputMap = inputIt(key) // library marker kkossev.deviceProfileLibV4, line 75
+                    if (inputMap != null && inputMap != [:]) { // library marker kkossev.deviceProfileLibV4, line 76
+                        input inputMap // library marker kkossev.deviceProfileLibV4, line 77
+                    } // library marker kkossev.deviceProfileLibV4, line 78
+                } // library marker kkossev.deviceProfileLibV4, line 79
+            } // library marker kkossev.deviceProfileLibV4, line 80
+            input(name: 'forcedProfile', type: 'enum', title: '<b>⚠️ Device Profile</b>', description: 'Which set of datapoints, attributes and preferences this driver uses for your device. Matched automatically from the model and manufacturer when the device is paired.<br>Change it manually only if your device was not recognized - the wrong profile stops it working correctly.<br>After changing the profile, pair the device again to your hub, without deleting it! Otherwise the new configuration will never reach a battery-powered "sleepy" device.',  options: getDeviceProfilesMap()) // library marker kkossev.deviceProfileLibV4, line 81
+            // Note: Custom JSON profiles are now managed via loadCustomProfiles() command, not preferences // library marker kkossev.deviceProfileLibV4, line 82
+        } // library marker kkossev.deviceProfileLibV4, line 83
+    } // library marker kkossev.deviceProfileLibV4, line 84
+
+} // library marker kkossev.deviceProfileLibV4, line 86
+
+private boolean is2in1() { return getDeviceProfile().startsWith('TS0601_2IN1')  }   // patch! // library marker kkossev.deviceProfileLibV4, line 88
+
+public String  getDeviceProfile()       { state?.deviceProfile ?: 'UNKNOWN' } // library marker kkossev.deviceProfileLibV4, line 90
+public Map     getDEVICE()              {  // library marker kkossev.deviceProfileLibV4, line 91
+    // Use V4 approach only. Backward compatibility with V3 is dropped // library marker kkossev.deviceProfileLibV4, line 92
+    if (this.hasProperty('g_currentProfilesV4')) { // library marker kkossev.deviceProfileLibV4, line 93
+        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 94
+        return getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 95
+    }  // library marker kkossev.deviceProfileLibV4, line 96
+    return [:] // library marker kkossev.deviceProfileLibV4, line 97
+} // library marker kkossev.deviceProfileLibV4, line 98
+
+// ---- V4 Profile Management Methods ---- // library marker kkossev.deviceProfileLibV4, line 100
+
+/** // library marker kkossev.deviceProfileLibV4, line 102
+ * Gets the current device's profile data from g_currentProfilesV4 map // library marker kkossev.deviceProfileLibV4, line 103
+ * Falls back to g_deviceProfilesV4 if g_currentProfilesV4 entry doesn't exist // library marker kkossev.deviceProfileLibV4, line 104
+ * @return Map containing the device profile data // library marker kkossev.deviceProfileLibV4, line 105
+ */ // library marker kkossev.deviceProfileLibV4, line 106
+private Map getCurrentDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 107
+    if (!this.hasProperty('g_currentProfilesV4') || g_currentProfilesV4 == null) {  // library marker kkossev.deviceProfileLibV4, line 108
+        return [:]  // NO fallback to V3 method // library marker kkossev.deviceProfileLibV4, line 109
+    } // library marker kkossev.deviceProfileLibV4, line 110
+
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 112
+    Map currentProfile = g_currentProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 113
+
+    if (currentProfile != null && currentProfile != [:]) { // library marker kkossev.deviceProfileLibV4, line 115
+        return currentProfile // library marker kkossev.deviceProfileLibV4, line 116
+    } else { // library marker kkossev.deviceProfileLibV4, line 117
+        // Profile not loaded yet, use V3 fallback // library marker kkossev.deviceProfileLibV4, line 118
+        return [:] // library marker kkossev.deviceProfileLibV4, line 119
+    } // library marker kkossev.deviceProfileLibV4, line 120
+} // library marker kkossev.deviceProfileLibV4, line 121
+
+/** // library marker kkossev.deviceProfileLibV4, line 123
+ * Ensures the current device's profile is loaded in g_currentProfilesV4 // library marker kkossev.deviceProfileLibV4, line 124
+ * Should be called before accessing device-specific profile data // library marker kkossev.deviceProfileLibV4, line 125
+ */ // library marker kkossev.deviceProfileLibV4, line 126
+private void ensureCurrentProfileLoaded() { // library marker kkossev.deviceProfileLibV4, line 127
+    if (!this.hasProperty('g_currentProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 128
+        return  // V4 not available, stick with V3 // library marker kkossev.deviceProfileLibV4, line 129
+    } // library marker kkossev.deviceProfileLibV4, line 130
+    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 131
+        logTrace "ensureCurrentProfileLoaded: in cooldown period, skipping profile load" // library marker kkossev.deviceProfileLibV4, line 132
+        return // library marker kkossev.deviceProfileLibV4, line 133
+    } // library marker kkossev.deviceProfileLibV4, line 134
+
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 136
+    if (!g_currentProfilesV4 || !g_currentProfilesV4.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 137
+        populateCurrentProfile(dni) // library marker kkossev.deviceProfileLibV4, line 138
+    } // library marker kkossev.deviceProfileLibV4, line 139
+} // library marker kkossev.deviceProfileLibV4, line 140
+
+/** // library marker kkossev.deviceProfileLibV4, line 142
+ * Returns the appropriate profiles map for this device // library marker kkossev.deviceProfileLibV4, line 143
+ * Uses custom profiles if loaded for this device, otherwise standard profiles // library marker kkossev.deviceProfileLibV4, line 144
+ * @return Map of device profiles (either custom or standard) // library marker kkossev.deviceProfileLibV4, line 145
+ */ // library marker kkossev.deviceProfileLibV4, line 146
+private Map getDeviceProfilesSource() { // library marker kkossev.deviceProfileLibV4, line 147
+    if (!this.hasProperty('g_customProfilesV4')) { // library marker kkossev.deviceProfileLibV4, line 148
+        return g_deviceProfilesV4  // Fallback if custom profiles not available // library marker kkossev.deviceProfileLibV4, line 149
+    } // library marker kkossev.deviceProfileLibV4, line 150
+
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 152
+
+    // If this device has custom profiles loaded, use them // library marker kkossev.deviceProfileLibV4, line 154
+    if (g_customProfilesV4?.containsKey(dni) && g_customProfilesV4[dni] != null) { // library marker kkossev.deviceProfileLibV4, line 155
+        logDebug "getDeviceProfilesSource: using CUSTOM profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 156
+        return g_customProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 157
+    } // library marker kkossev.deviceProfileLibV4, line 158
+
+    // Otherwise use standard shared profiles // library marker kkossev.deviceProfileLibV4, line 160
+    logTrace "getDeviceProfilesSource: using STANDARD profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 161
+    return g_deviceProfilesV4 // library marker kkossev.deviceProfileLibV4, line 162
+} // library marker kkossev.deviceProfileLibV4, line 163
+
+/** // library marker kkossev.deviceProfileLibV4, line 165
+ * Loads custom profiles from a specific JSON file for a specific device // library marker kkossev.deviceProfileLibV4, line 166
+ * @param dni Device Network ID // library marker kkossev.deviceProfileLibV4, line 167
+ * @param filename Custom JSON filename // library marker kkossev.deviceProfileLibV4, line 168
+ * @return true if loaded successfully, false otherwise // library marker kkossev.deviceProfileLibV4, line 169
+ */ // library marker kkossev.deviceProfileLibV4, line 170
+private boolean loadCustomProfilesForDevice(String dni, String filename) { // library marker kkossev.deviceProfileLibV4, line 171
+    logDebug "loadCustomProfilesForDevice: loading ${filename} for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 172
+
+    try { // library marker kkossev.deviceProfileLibV4, line 174
+        // Read custom JSON file // library marker kkossev.deviceProfileLibV4, line 175
+        def data = readFile(filename) // library marker kkossev.deviceProfileLibV4, line 176
+        if (data == null) { // library marker kkossev.deviceProfileLibV4, line 177
+            logWarn "loadCustomProfilesForDevice: failed to read ${filename}" // library marker kkossev.deviceProfileLibV4, line 178
+            return false // library marker kkossev.deviceProfileLibV4, line 179
+        } // library marker kkossev.deviceProfileLibV4, line 180
+
+        // Parse JSON // library marker kkossev.deviceProfileLibV4, line 182
+        def jsonSlurper = new JsonSlurper() // library marker kkossev.deviceProfileLibV4, line 183
+        def parsed = jsonSlurper.parseText("${data}") // library marker kkossev.deviceProfileLibV4, line 184
+
+        def customProfiles = parsed?.deviceProfiles // library marker kkossev.deviceProfileLibV4, line 186
+        if (!(customProfiles instanceof Map) || customProfiles.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 187
+            logWarn "loadCustomProfilesForDevice: no deviceProfiles found in ${filename}" // library marker kkossev.deviceProfileLibV4, line 188
+            return false // library marker kkossev.deviceProfileLibV4, line 189
+        } // library marker kkossev.deviceProfileLibV4, line 190
+
+        // Store in g_customProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 192
+        if (g_customProfilesV4 == null) { g_customProfilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 193
+        g_customProfilesV4[dni] = customProfiles // library marker kkossev.deviceProfileLibV4, line 194
+
+        // Also store metadata in state // library marker kkossev.deviceProfileLibV4, line 196
+        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 197
+        state.profilesV4['lastJSONSource'] = 'custom' // library marker kkossev.deviceProfileLibV4, line 198
+        state.profilesV4['customJSONFilename'] = filename // library marker kkossev.deviceProfileLibV4, line 199
+        state.profilesV4['customVersion'] = parsed?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 200
+        state.profilesV4['customTimestamp'] = parsed?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 201
+        state.profilesV4['customProfileCount'] = customProfiles.size() // library marker kkossev.deviceProfileLibV4, line 202
+
+        // Send deviceProfileFile attribute event // library marker kkossev.deviceProfileLibV4, line 204
+        sendEvent(name: 'deviceProfileFile', value: filename, descriptionText: "Custom profile loaded from ${filename}", type: 'digital') // library marker kkossev.deviceProfileLibV4, line 205
+
+        logInfo "loadCustomProfilesForDevice: loaded ${customProfiles.size()} custom profiles from ${filename} (version: ${parsed?.version}, timestamp: ${parsed?.timestamp})" // library marker kkossev.deviceProfileLibV4, line 207
+        return true // library marker kkossev.deviceProfileLibV4, line 208
+
+    } catch (Exception e) { // library marker kkossev.deviceProfileLibV4, line 210
+        logError "loadCustomProfilesForDevice: exception loading ${filename}: ${e.message}" // library marker kkossev.deviceProfileLibV4, line 211
+        return false // library marker kkossev.deviceProfileLibV4, line 212
+    } // library marker kkossev.deviceProfileLibV4, line 213
+} // library marker kkossev.deviceProfileLibV4, line 214
+
+/** // library marker kkossev.deviceProfileLibV4, line 216
+ * Populates g_currentProfilesV4 entry for the specified device // library marker kkossev.deviceProfileLibV4, line 217
+ * Extracts complete profile data from g_deviceProfilesV4 (excluding fingerprints) // library marker kkossev.deviceProfileLibV4, line 218
+ * @param dni Device Network ID to use as key // library marker kkossev.deviceProfileLibV4, line 219
+ */ // library marker kkossev.deviceProfileLibV4, line 220
+private void populateCurrentProfile(String dni) { // library marker kkossev.deviceProfileLibV4, line 221
+    logDebug "populateCurrentProfile: populating profile for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 222
+    if (!this.hasProperty('g_currentProfilesV4') || !this.hasProperty('g_deviceProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 223
+        return // library marker kkossev.deviceProfileLibV4, line 224
+    } // library marker kkossev.deviceProfileLibV4, line 225
+
+    String profileName = getDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 227
+    if (!profileName || profileName == 'UNKNOWN') { // library marker kkossev.deviceProfileLibV4, line 228
+        logWarn "populateCurrentProfile: cannot populate profile for ${dni} - profile name is ${profileName}" // library marker kkossev.deviceProfileLibV4, line 229
+        return // library marker kkossev.deviceProfileLibV4, line 230
+    } // library marker kkossev.deviceProfileLibV4, line 231
+    logDebug "ensuring profiles loaded for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 232
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 233
+
+    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 235
+    String source = (this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) ? "CUSTOM" : "STANDARD" // library marker kkossev.deviceProfileLibV4, line 236
+
+    logDebug "populateCurrentProfile: using ${source} profiles source" // library marker kkossev.deviceProfileLibV4, line 238
+    logDebug "populateCurrentProfile: profiles map has ${profiles?.size() ?: 0} entries: ${profiles?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 239
+
+    if (profiles == null || profiles.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 241
+        logWarn "populateCurrentProfile: cannot populate profile for ${dni} - profiles source is null or empty" // library marker kkossev.deviceProfileLibV4, line 242
+        return // library marker kkossev.deviceProfileLibV4, line 243
+    } // library marker kkossev.deviceProfileLibV4, line 244
+
+    Map sourceProfile = profiles[profileName] // library marker kkossev.deviceProfileLibV4, line 246
+    logDebug "populateCurrentProfile: looking for profile '${profileName}' in ${source} profiles" // library marker kkossev.deviceProfileLibV4, line 247
+    logDebug "populateCurrentProfile: sourceProfile is ${sourceProfile == null ? 'NULL' : 'FOUND with ' + sourceProfile.keySet().size() + ' keys'}" // library marker kkossev.deviceProfileLibV4, line 248
+
+    if (sourceProfile) { // library marker kkossev.deviceProfileLibV4, line 250
+        // Clone the profile data and remove fingerprints (already in g_deviceFingerprintsV4) // library marker kkossev.deviceProfileLibV4, line 251
+        Map profileData = sourceProfile.clone() // library marker kkossev.deviceProfileLibV4, line 252
+        logDebug "populateCurrentProfile: cloned profile has ${profileData?.keySet()?.size() ?: 0} keys: ${profileData?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 253
+        profileData?.remove('fingerprints') // library marker kkossev.deviceProfileLibV4, line 254
+        if (g_currentProfilesV4 == null) { g_currentProfilesV4 = [:] }   // initialize if null // library marker kkossev.deviceProfileLibV4, line 255
+        g_currentProfilesV4[dni] = profileData // library marker kkossev.deviceProfileLibV4, line 256
+        logDebug "populateCurrentProfile: stored profile in g_currentProfilesV4[${dni}]" // library marker kkossev.deviceProfileLibV4, line 257
+
+        sendInfoEvent "Successfully loaded profile '${profileName}' from ${source} profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 259
+
+        // Clear any stale WARNING attribute since we successfully loaded the profile // library marker kkossev.deviceProfileLibV4, line 261
+        device.deleteCurrentState('WARNING') // library marker kkossev.deviceProfileLibV4, line 262
+    } else { // library marker kkossev.deviceProfileLibV4, line 263
+        logWarn "populateCurrentProfile: profile '${profileName}' not found in ${source} profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 264
+        logWarn "populateCurrentProfile: available profiles: ${profiles?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 265
+    } // library marker kkossev.deviceProfileLibV4, line 266
+} // library marker kkossev.deviceProfileLibV4, line 267
+
+/** // library marker kkossev.deviceProfileLibV4, line 269
+ * Disposes of V3 profile data to free memory once all devices have their profiles loaded // library marker kkossev.deviceProfileLibV4, line 270
+ * Should only be called when it's safe to remove V3 data // library marker kkossev.deviceProfileLibV4, line 271
+ */ // library marker kkossev.deviceProfileLibV4, line 272
+void disposeV3ProfilesIfReady() { // library marker kkossev.deviceProfileLibV4, line 273
+    if (!this.hasProperty('g_currentProfilesV4') || !this.hasProperty('g_deviceProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 274
+        return // library marker kkossev.deviceProfileLibV4, line 275
+    } // library marker kkossev.deviceProfileLibV4, line 276
+
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 278
+    if (g_currentProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 279
+        // This device has its profile loaded, it's safe to dispose V3 for this device // library marker kkossev.deviceProfileLibV4, line 280
+        logDebug "disposeV3ProfilesIfReady: device ${dni} has current profile loaded - V3 can be disposed" // library marker kkossev.deviceProfileLibV4, line 281
+        // Note: In a production environment, you might want more sophisticated logic // library marker kkossev.deviceProfileLibV4, line 282
+        // to check if ALL active devices have their profiles loaded before disposing V3 // library marker kkossev.deviceProfileLibV4, line 283
+    } else { // library marker kkossev.deviceProfileLibV4, line 284
+        logDebug "disposeV3ProfilesIfReady: device ${dni} does not have current profile loaded - keeping V3" // library marker kkossev.deviceProfileLibV4, line 285
+    } // library marker kkossev.deviceProfileLibV4, line 286
+} // library marker kkossev.deviceProfileLibV4, line 287
+
+/** // library marker kkossev.deviceProfileLibV4, line 289
+ * Forces disposal of V4 profiles to free memory // library marker kkossev.deviceProfileLibV4, line 290
+ * Use with caution - only when you're sure all needed profiles are in g_currentProfilesV4 // library marker kkossev.deviceProfileLibV4, line 291
+ */ // library marker kkossev.deviceProfileLibV4, line 292
+void forceDisposeV4Profiles() { // library marker kkossev.deviceProfileLibV4, line 293
+    if (!this.hasProperty('g_deviceProfilesV4')) {  // library marker kkossev.deviceProfileLibV4, line 294
+        return // library marker kkossev.deviceProfileLibV4, line 295
+    } // library marker kkossev.deviceProfileLibV4, line 296
+
+    int sizeBefore = g_deviceProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 298
+    g_deviceProfilesV4 = null // library marker kkossev.deviceProfileLibV4, line 299
+    if (this.hasProperty('g_profilesLoaded')) { g_profilesLoaded = false } // library marker kkossev.deviceProfileLibV4, line 300
+    logInfo "forceDisposeV4Profiles: disposed ${sizeBefore} V4 profiles to free memory" // library marker kkossev.deviceProfileLibV4, line 301
+} // library marker kkossev.deviceProfileLibV4, line 302
+
+public Set     getDeviceProfiles()      { g_deviceProfilesV4 != null ? g_deviceProfilesV4?.keySet() : [] } // library marker kkossev.deviceProfileLibV4, line 304
+
+// TODO - check why it returns list instead of set or map ??? TODO // library marker kkossev.deviceProfileLibV4, line 306
+public List<String> getDeviceProfilesMap()   { // library marker kkossev.deviceProfileLibV4, line 307
+    // if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 308
+    // better don't ... // library marker kkossev.deviceProfileLibV4, line 309
+    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 310
+    if (profiles == null || profiles.isEmpty()) { return [] } // library marker kkossev.deviceProfileLibV4, line 311
+    List<String> activeProfiles = [] // library marker kkossev.deviceProfileLibV4, line 312
+    profiles.each { profileName, profileMap -> // library marker kkossev.deviceProfileLibV4, line 313
+        if ((profileMap.device?.isDepricated ?: false) != true) { // library marker kkossev.deviceProfileLibV4, line 314
+            activeProfiles.add(profileMap.description ?: '---') // library marker kkossev.deviceProfileLibV4, line 315
+        } // library marker kkossev.deviceProfileLibV4, line 316
+    } // library marker kkossev.deviceProfileLibV4, line 317
+    return activeProfiles // library marker kkossev.deviceProfileLibV4, line 318
+} // library marker kkossev.deviceProfileLibV4, line 319
+
+// ---------------------------------- g_deviceProfilesV4 helper functions -------------------------------------------- // library marker kkossev.deviceProfileLibV4, line 321
+
+/** // library marker kkossev.deviceProfileLibV4, line 323
+ * Returns the device fingerprints map // library marker kkossev.deviceProfileLibV4, line 324
+ * @return The g_deviceFingerprintsV4 map containing description and fingerprints for each profile // library marker kkossev.deviceProfileLibV4, line 325
+ */ // library marker kkossev.deviceProfileLibV4, line 326
+public Map getDeviceFingerprintsV4() { // library marker kkossev.deviceProfileLibV4, line 327
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 328
+    return this.hasProperty('g_deviceFingerprintsV4') ? g_deviceFingerprintsV4 : [:] // library marker kkossev.deviceProfileLibV4, line 329
+} // library marker kkossev.deviceProfileLibV4, line 330
+
+/** // library marker kkossev.deviceProfileLibV4, line 332
+ * Returns the profile key for a given profile description. // library marker kkossev.deviceProfileLibV4, line 333
+ * @param valueStr The profile description to search for. // library marker kkossev.deviceProfileLibV4, line 334
+ * @return The profile key if found, otherwise null. // library marker kkossev.deviceProfileLibV4, line 335
+ */ // library marker kkossev.deviceProfileLibV4, line 336
+public String getProfileKey(final String valueStr) { // library marker kkossev.deviceProfileLibV4, line 337
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 338
+    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 339
+    if (profiles != null) { return profiles.find { _, profileMap -> profileMap.description == valueStr }?.key } // library marker kkossev.deviceProfileLibV4, line 340
+    else { return null } // library marker kkossev.deviceProfileLibV4, line 341
+} // library marker kkossev.deviceProfileLibV4, line 342
+
+/** // library marker kkossev.deviceProfileLibV4, line 344
+ * Finds the preferences map for the given parameter. // library marker kkossev.deviceProfileLibV4, line 345
+ * @param param The parameter to find the preferences map for. // library marker kkossev.deviceProfileLibV4, line 346
+ * @param debug Whether or not to output debug logs. // library marker kkossev.deviceProfileLibV4, line 347
+ * @return returns either tuyaDPs or attributes map, depending on where the preference (param) is found // library marker kkossev.deviceProfileLibV4, line 348
+ * @return empty map [:] if param is not defined for this device. // library marker kkossev.deviceProfileLibV4, line 349
+ */ // library marker kkossev.deviceProfileLibV4, line 350
+private Map getPreferencesMapByName(final String param, boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 351
+    Map foundMap = [:] // library marker kkossev.deviceProfileLibV4, line 352
+    if (!(param in DEVICE?.preferences)) { if (debug) { log.warn "getPreferencesMapByName: preference ${param} not defined for this device!" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 353
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 354
+    def preference // library marker kkossev.deviceProfileLibV4, line 355
+    try { // library marker kkossev.deviceProfileLibV4, line 356
+        preference = DEVICE?.preferences["$param"] // library marker kkossev.deviceProfileLibV4, line 357
+        if (debug) { log.debug "getPreferencesMapByName: preference ${param} found. value is ${preference}" } // library marker kkossev.deviceProfileLibV4, line 358
+        if (preference in [true, false]) { // library marker kkossev.deviceProfileLibV4, line 359
+            // find the preference in the tuyaDPs map // library marker kkossev.deviceProfileLibV4, line 360
+            logDebug "getPreferencesMapByName: preference ${param} is boolean" // library marker kkossev.deviceProfileLibV4, line 361
+            return [:]     // no maps for predefined preferences ! // library marker kkossev.deviceProfileLibV4, line 362
+        } // library marker kkossev.deviceProfileLibV4, line 363
+        if (safeToInt(preference, -1) > 0) {             //if (preference instanceof Number) { // library marker kkossev.deviceProfileLibV4, line 364
+            int dp = safeToInt(preference) // library marker kkossev.deviceProfileLibV4, line 365
+            //if (debug) log.trace "getPreferencesMapByName: param ${param} preference ${preference} is number (${dp})" // library marker kkossev.deviceProfileLibV4, line 366
+            foundMap = DEVICE?.tuyaDPs.find { it.dp == dp } // library marker kkossev.deviceProfileLibV4, line 367
+        } // library marker kkossev.deviceProfileLibV4, line 368
+        else { // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 369
+            //if (debug) { log.trace "${DEVICE?.attributes}" } // library marker kkossev.deviceProfileLibV4, line 370
+            foundMap = DEVICE?.attributes.find { it.at == preference } // library marker kkossev.deviceProfileLibV4, line 371
+        } // library marker kkossev.deviceProfileLibV4, line 372
+    // TODO - could be also 'true' or 'false' ... // library marker kkossev.deviceProfileLibV4, line 373
+    } catch (e) { // library marker kkossev.deviceProfileLibV4, line 374
+        if (debug) { log.warn "getPreferencesMapByName: exception ${e} caught when getting preference ${param} !" } // library marker kkossev.deviceProfileLibV4, line 375
+        return [:] // library marker kkossev.deviceProfileLibV4, line 376
+    } // library marker kkossev.deviceProfileLibV4, line 377
+    if (debug) { log.debug "getPreferencesMapByName: foundMap = ${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 378
+    return foundMap // library marker kkossev.deviceProfileLibV4, line 379
+} // library marker kkossev.deviceProfileLibV4, line 380
+
+public Map getAttributesMap(String attribName, boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 382
+    Map foundMap = [:] // library marker kkossev.deviceProfileLibV4, line 383
+    List<Map> searchMapList = [] // library marker kkossev.deviceProfileLibV4, line 384
+    if (debug) { logDebug "getAttributesMap: searching for attribute ${attribName} in tuyaDPs" } // library marker kkossev.deviceProfileLibV4, line 385
+    if (DEVICE?.tuyaDPs != null && DEVICE?.tuyaDPs != [:]) { // library marker kkossev.deviceProfileLibV4, line 386
+        searchMapList =  DEVICE?.tuyaDPs // library marker kkossev.deviceProfileLibV4, line 387
+        foundMap = searchMapList.find { it.name == attribName } // library marker kkossev.deviceProfileLibV4, line 388
+        if (foundMap != null) { // library marker kkossev.deviceProfileLibV4, line 389
+            if (debug) { logDebug "getAttributesMap: foundMap = ${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 390
+            return foundMap // library marker kkossev.deviceProfileLibV4, line 391
+        } // library marker kkossev.deviceProfileLibV4, line 392
+    } // library marker kkossev.deviceProfileLibV4, line 393
+    if (debug) { logDebug "getAttributesMap: searching for attribute ${attribName} in attributes" } // library marker kkossev.deviceProfileLibV4, line 394
+    if (DEVICE?.attributes != null && DEVICE?.attributes != [:]) { // library marker kkossev.deviceProfileLibV4, line 395
+        searchMapList  =  DEVICE?.attributes // library marker kkossev.deviceProfileLibV4, line 396
+        foundMap = searchMapList.find { it.name == attribName } // library marker kkossev.deviceProfileLibV4, line 397
+        if (foundMap != null) { // library marker kkossev.deviceProfileLibV4, line 398
+            if (debug) { logDebug "getAttributesMap: foundMap = ${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 399
+            return foundMap // library marker kkossev.deviceProfileLibV4, line 400
+        } // library marker kkossev.deviceProfileLibV4, line 401
+    } // library marker kkossev.deviceProfileLibV4, line 402
+    if (debug) { logDebug "getAttributesMap: attribute ${attribName} not found in tuyaDPs or attributes map! foundMap=${foundMap}" } // library marker kkossev.deviceProfileLibV4, line 403
+    return [:] // library marker kkossev.deviceProfileLibV4, line 404
+} // library marker kkossev.deviceProfileLibV4, line 405
+
+/** // library marker kkossev.deviceProfileLibV4, line 407
+ * Resets the device preferences to their default values. // library marker kkossev.deviceProfileLibV4, line 408
+ * @param debug A boolean indicating whether to output debug information. // library marker kkossev.deviceProfileLibV4, line 409
+ */ // library marker kkossev.deviceProfileLibV4, line 410
+public void resetPreferencesToDefaults(boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 411
+    logDebug "resetPreferencesToDefaults: DEVICE=${DEVICE?.description} preferences=${DEVICE?.preferences}" // library marker kkossev.deviceProfileLibV4, line 412
+    if (DEVICE == null || DEVICE?.preferences == null || DEVICE?.preferences == [:]) { logDebug 'Preferences not found!' ; return } // library marker kkossev.deviceProfileLibV4, line 413
+    Map preferences = DEVICE?.preferences ?: [:] // library marker kkossev.deviceProfileLibV4, line 414
+    if (preferences == null || preferences == [:]) { logDebug 'Preferences not found!' ; return } // library marker kkossev.deviceProfileLibV4, line 415
+    Map parMap = [:] // library marker kkossev.deviceProfileLibV4, line 416
+    preferences.each { parName, mapValue -> // library marker kkossev.deviceProfileLibV4, line 417
+        //if (debug) { log.trace "$parName $mapValue" } // library marker kkossev.deviceProfileLibV4, line 418
+        if ((mapValue in [true, false]) || (mapValue in ['true', 'false'])) { // library marker kkossev.deviceProfileLibV4, line 419
+            logDebug "Preference ${parName} is predefined -> (${mapValue})"     // what was the idea here? // library marker kkossev.deviceProfileLibV4, line 420
+            return // continue // library marker kkossev.deviceProfileLibV4, line 421
+        } // library marker kkossev.deviceProfileLibV4, line 422
+        parMap = getPreferencesMapByName(parName, false)    // the individual preference map // library marker kkossev.deviceProfileLibV4, line 423
+        if (parMap == null || parMap?.isEmpty()) { logDebug "Preference ${parName} not found in tuyaDPs or attributes map!";  return }    // continue // library marker kkossev.deviceProfileLibV4, line 424
+        // at:'0x0406:0x0020', name:'fadingTime', type:'enum', dt: '0x21', rw: 'rw', min:15, max:999, defVal:'30', scale:1, unit:'seconds', map:[15:'15 seconds', 30:'30 seconds', 60:'60 seconds', 120:'120 seconds', 300:'300 seconds'], title:'<b>Fading Time</b>',   description:'Radar fading time in seconds</i>'], // library marker kkossev.deviceProfileLibV4, line 425
+        if (parMap?.defVal == null) { logDebug "no default value for preference ${parName} !" ; return }     // continue // library marker kkossev.deviceProfileLibV4, line 426
+        if (debug) { log.info "setting par ${parMap.name} defVal = ${parMap.defVal} (type:${parMap.type})" } // library marker kkossev.deviceProfileLibV4, line 427
+        String str = parMap.name // library marker kkossev.deviceProfileLibV4, line 428
+        device.updateSetting("$str", [value:parMap.defVal as String, type:parMap.type]) // library marker kkossev.deviceProfileLibV4, line 429
+    } // library marker kkossev.deviceProfileLibV4, line 430
+    logInfo 'Preferences reset to default values' // library marker kkossev.deviceProfileLibV4, line 431
+} // library marker kkossev.deviceProfileLibV4, line 432
+
+/** // library marker kkossev.deviceProfileLibV4, line 434
+ * Returns a list of valid parameters per model based on the device preferences. // library marker kkossev.deviceProfileLibV4, line 435
+ * // library marker kkossev.deviceProfileLibV4, line 436
+ * @return List of valid parameters. // library marker kkossev.deviceProfileLibV4, line 437
+ */ // library marker kkossev.deviceProfileLibV4, line 438
+private List<String> getValidParsPerModel() { // library marker kkossev.deviceProfileLibV4, line 439
+    List<String> validPars = [] // library marker kkossev.deviceProfileLibV4, line 440
+    if (DEVICE?.preferences != null && DEVICE?.preferences != [:]) { // library marker kkossev.deviceProfileLibV4, line 441
+        // use the preferences to validate the parameters // library marker kkossev.deviceProfileLibV4, line 442
+        validPars = DEVICE?.preferences.keySet().toList() // library marker kkossev.deviceProfileLibV4, line 443
+    } // library marker kkossev.deviceProfileLibV4, line 444
+    return validPars // library marker kkossev.deviceProfileLibV4, line 445
+} // library marker kkossev.deviceProfileLibV4, line 446
+
+/* groovylint-disable-next-line MethodReturnTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 448
+private def getScaledPreferenceValue(String preference, Map dpMap) {        // TODO - not used ??? // library marker kkossev.deviceProfileLibV4, line 449
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 450
+    def value = settings."${preference}" // library marker kkossev.deviceProfileLibV4, line 451
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 452
+    def scaledValue // library marker kkossev.deviceProfileLibV4, line 453
+    if (value == null) { // library marker kkossev.deviceProfileLibV4, line 454
+        logDebug "getScaledPreferenceValue: preference ${preference} not found!" // library marker kkossev.deviceProfileLibV4, line 455
+        return null // library marker kkossev.deviceProfileLibV4, line 456
+    } // library marker kkossev.deviceProfileLibV4, line 457
+    switch (dpMap.type) { // library marker kkossev.deviceProfileLibV4, line 458
+        case 'number' : // library marker kkossev.deviceProfileLibV4, line 459
+            scaledValue = safeToInt(value) // library marker kkossev.deviceProfileLibV4, line 460
+            break // library marker kkossev.deviceProfileLibV4, line 461
+        case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 462
+            scaledValue = safeToDouble(value) // library marker kkossev.deviceProfileLibV4, line 463
+            if (dpMap.scale != null && dpMap.scale != 1) { // library marker kkossev.deviceProfileLibV4, line 464
+                scaledValue = Math.round(scaledValue * dpMap.scale) // library marker kkossev.deviceProfileLibV4, line 465
+            } // library marker kkossev.deviceProfileLibV4, line 466
+            break // library marker kkossev.deviceProfileLibV4, line 467
+        case 'bool' : // library marker kkossev.deviceProfileLibV4, line 468
+            scaledValue = value == 'true' ? 1 : 0 // library marker kkossev.deviceProfileLibV4, line 469
+            break // library marker kkossev.deviceProfileLibV4, line 470
+        case 'enum' : // library marker kkossev.deviceProfileLibV4, line 471
+            //logWarn "getScaledPreferenceValue: <b>ENUM</b> preference ${preference} type:${dpMap.type} value = ${value} dpMap.scale=${dpMap.scale}" // library marker kkossev.deviceProfileLibV4, line 472
+            if (dpMap.map == null) { // library marker kkossev.deviceProfileLibV4, line 473
+                logDebug "getScaledPreferenceValue: preference ${preference} has no map defined!" // library marker kkossev.deviceProfileLibV4, line 474
+                return null // library marker kkossev.deviceProfileLibV4, line 475
+            } // library marker kkossev.deviceProfileLibV4, line 476
+            scaledValue = value // library marker kkossev.deviceProfileLibV4, line 477
+            if (dpMap.scale != null && safeToInt(dpMap.scale) != 1) { // library marker kkossev.deviceProfileLibV4, line 478
+                scaledValue = Math.round(safeToDouble(scaledValue ) * safeToInt(dpMap.scale)) // library marker kkossev.deviceProfileLibV4, line 479
+            } // library marker kkossev.deviceProfileLibV4, line 480
+            break // library marker kkossev.deviceProfileLibV4, line 481
+        default : // library marker kkossev.deviceProfileLibV4, line 482
+            logDebug "getScaledPreferenceValue: preference ${preference} has unsupported type ${dpMap.type}!" // library marker kkossev.deviceProfileLibV4, line 483
+            return null // library marker kkossev.deviceProfileLibV4, line 484
+    } // library marker kkossev.deviceProfileLibV4, line 485
+    //logDebug "getScaledPreferenceValue: preference ${preference} value = ${value} scaledValue = ${scaledValue} (scale=${dpMap.scale})" // library marker kkossev.deviceProfileLibV4, line 486
+    return scaledValue // library marker kkossev.deviceProfileLibV4, line 487
+} // library marker kkossev.deviceProfileLibV4, line 488
+
+// called from customUpdated() method in the custom driver // library marker kkossev.deviceProfileLibV4, line 490
+// TODO !!!!!!!!!! - refactor it !!!  IAS settings do not use Tuya DPs !!! // library marker kkossev.deviceProfileLibV4, line 491
+public void updateAllPreferences() { // library marker kkossev.deviceProfileLibV4, line 492
+    logDebug "updateAllPreferences: preferences=${DEVICE?.preferences}" // library marker kkossev.deviceProfileLibV4, line 493
+    if (DEVICE?.preferences == null || DEVICE?.preferences == [:]) { // library marker kkossev.deviceProfileLibV4, line 494
+        logDebug "updateAllPreferences: no preferences defined for device profile ${getDeviceProfile()}" // library marker kkossev.deviceProfileLibV4, line 495
+        return // library marker kkossev.deviceProfileLibV4, line 496
+    } // library marker kkossev.deviceProfileLibV4, line 497
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 498
+    def preferenceValue    // int or String for enums // library marker kkossev.deviceProfileLibV4, line 499
+    // itterate over the preferences map and update the device settings // library marker kkossev.deviceProfileLibV4, line 500
+    (DEVICE?.preferences).each { name, dp -> // library marker kkossev.deviceProfileLibV4, line 501
+        Map foundMap = getPreferencesMapByName(name, false) // library marker kkossev.deviceProfileLibV4, line 502
+        logDebug "updateAllPreferences: foundMap = ${foundMap}" // library marker kkossev.deviceProfileLibV4, line 503
+        if (foundMap != null && foundMap != [:]) { // library marker kkossev.deviceProfileLibV4, line 504
+            // preferenceValue = getScaledPreferenceValue(name, foundMap) // library marker kkossev.deviceProfileLibV4, line 505
+            preferenceValue = settings."${name}" // library marker kkossev.deviceProfileLibV4, line 506
+            logTrace"preferenceValue = ${preferenceValue}" // library marker kkossev.deviceProfileLibV4, line 507
+            if (foundMap.type == 'enum' && foundMap.scale != null && foundMap.scale != 1 && foundMap.scale != 0) { // library marker kkossev.deviceProfileLibV4, line 508
+                // scale the value // library marker kkossev.deviceProfileLibV4, line 509
+                preferenceValue = (safeToDouble(preferenceValue) / safeToInt(foundMap.scale)) as double // library marker kkossev.deviceProfileLibV4, line 510
+            } // library marker kkossev.deviceProfileLibV4, line 511
+            if (preferenceValue != null) { // library marker kkossev.deviceProfileLibV4, line 512
+                setPar(name, preferenceValue.toString()) // library marker kkossev.deviceProfileLibV4, line 513
+            } // library marker kkossev.deviceProfileLibV4, line 514
+            else { logDebug "updateAllPreferences: preference ${name} is not set (preferenceValue was null)" ;  return } // library marker kkossev.deviceProfileLibV4, line 515
+        } // library marker kkossev.deviceProfileLibV4, line 516
+        else { logDebug "warning: couldn't find map for preference ${name}" ; return }  // TODO - supress the warning if the preference was boolean true/false // library marker kkossev.deviceProfileLibV4, line 517
+    } // library marker kkossev.deviceProfileLibV4, line 518
+    return // library marker kkossev.deviceProfileLibV4, line 519
+} // library marker kkossev.deviceProfileLibV4, line 520
+
+/* groovylint-disable-next-line MethodReturnTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 522
+def divideBy100(int val) { return (val as int) / 100 } // library marker kkossev.deviceProfileLibV4, line 523
+int multiplyBy100(int val) { return (val as int) * 100 } // library marker kkossev.deviceProfileLibV4, line 524
+int divideBy10(int val) { // library marker kkossev.deviceProfileLibV4, line 525
+    if (val > 10) { return (val as int) / 10 } // library marker kkossev.deviceProfileLibV4, line 526
+    else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 527
+} // library marker kkossev.deviceProfileLibV4, line 528
+int multiplyBy10(int val) { return (val as int) * 10 } // library marker kkossev.deviceProfileLibV4, line 529
+int divideBy1(int val) { return (val as int) / 1 }    //tests // library marker kkossev.deviceProfileLibV4, line 530
+int signedInt(int val) { // library marker kkossev.deviceProfileLibV4, line 531
+    if (val > 127) { return (val as int) - 256 } // library marker kkossev.deviceProfileLibV4, line 532
+    else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 533
+} // library marker kkossev.deviceProfileLibV4, line 534
+int invert(int val) { // library marker kkossev.deviceProfileLibV4, line 535
+    if (settings.invertMotion == true) { return val == 0 ? 1 : 0 } // library marker kkossev.deviceProfileLibV4, line 536
+    else { return val } // library marker kkossev.deviceProfileLibV4, line 537
+} // library marker kkossev.deviceProfileLibV4, line 538
+
+// called from setPar and sendAttribite methods for non-Tuya DPs // library marker kkossev.deviceProfileLibV4, line 540
+private List<String> zclWriteAttribute(Map attributesMap, int scaledValue) { // library marker kkossev.deviceProfileLibV4, line 541
+    if (attributesMap == null || attributesMap == [:]) { logWarn "attributesMap=${attributesMap}" ; return [] } // library marker kkossev.deviceProfileLibV4, line 542
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 543
+    Map map = [:] // library marker kkossev.deviceProfileLibV4, line 544
+    // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 545
+    try { // library marker kkossev.deviceProfileLibV4, line 546
+        map['cluster'] = hubitat.helper.HexUtils.hexStringToInt((attributesMap.at).split(':')[0]) as Integer // library marker kkossev.deviceProfileLibV4, line 547
+        map['attribute'] = hubitat.helper.HexUtils.hexStringToInt((attributesMap.at).split(':')[1]) as Integer // library marker kkossev.deviceProfileLibV4, line 548
+        map['dt']  = (attributesMap.dt != null && attributesMap.dt != '') ? hubitat.helper.HexUtils.hexStringToInt(attributesMap.dt) as Integer : null // library marker kkossev.deviceProfileLibV4, line 549
+        map['mfgCode'] = attributesMap.mfgCode ? attributesMap.mfgCode as String : null // library marker kkossev.deviceProfileLibV4, line 550
+        map['ep'] = (attributesMap.ep != null && attributesMap.ep != '') ? hubitat.helper.HexUtils.hexStringToInt(attributesMap.ep) as Integer : null // library marker kkossev.deviceProfileLibV4, line 551
+    } // library marker kkossev.deviceProfileLibV4, line 552
+    catch (e) { logWarn "setPar: Exception caught while splitting cluser and attribute <b>$customSetFunction</b>(<b>$scaledValue</b>) (val=${val})) :  '${e}' " ; return [] } // library marker kkossev.deviceProfileLibV4, line 553
+    // dt (data type) is obligatory when writing to a cluster... // library marker kkossev.deviceProfileLibV4, line 554
+    if (attributesMap.rw != null && attributesMap.rw == 'rw' && map.dt == null) { // library marker kkossev.deviceProfileLibV4, line 555
+        map.dt = attributesMap.type in ['number', 'decimal'] ? DataType.INT16 : DataType.ENUM8 // library marker kkossev.deviceProfileLibV4, line 556
+        logDebug "cluster:attribute ${attributesMap.at} is read-write, but no data type (dt) is defined! Assuming 0x${zigbee.convertToHexString(map.dt, 2)}" // library marker kkossev.deviceProfileLibV4, line 557
+    } // library marker kkossev.deviceProfileLibV4, line 558
+    int tuyaDelay = DEVICE?.device?.tuyaDelay as Integer ?: 150     // library marker kkossev.deviceProfileLibV4, line 559
+    if ((map.mfgCode != null && map.mfgCode != '') || (map.ep != null && map.ep != '')) { // library marker kkossev.deviceProfileLibV4, line 560
+        Map mfgCode = map.mfgCode != null ? ['mfgCode':map.mfgCode] : [:] // library marker kkossev.deviceProfileLibV4, line 561
+        Map ep = map.ep != null ? ['destEndpoint':map.ep] : [:] // library marker kkossev.deviceProfileLibV4, line 562
+        Map mapOptions = [:] // library marker kkossev.deviceProfileLibV4, line 563
+        if (mfgCode) mapOptions.putAll(mfgCode) // library marker kkossev.deviceProfileLibV4, line 564
+        if (ep) mapOptions.putAll(ep) // library marker kkossev.deviceProfileLibV4, line 565
+        //log.trace "$mapOptions" // library marker kkossev.deviceProfileLibV4, line 566
+        // Get delay from device profile or use default // library marker kkossev.deviceProfileLibV4, line 567
+        cmds = zigbee.writeAttribute(map.cluster as int, map.attribute as int, map.dt as int, scaledValue, mapOptions, delay = tuyaDelay) // library marker kkossev.deviceProfileLibV4, line 568
+    } // library marker kkossev.deviceProfileLibV4, line 569
+    else { // library marker kkossev.deviceProfileLibV4, line 570
+        cmds = zigbee.writeAttribute(map.cluster as int, map.attribute as int, map.dt as int, scaledValue, [:], delay = tuyaDelay) // library marker kkossev.deviceProfileLibV4, line 571
+    } // library marker kkossev.deviceProfileLibV4, line 572
+    return cmds // library marker kkossev.deviceProfileLibV4, line 573
+} // library marker kkossev.deviceProfileLibV4, line 574
+
+/** // library marker kkossev.deviceProfileLibV4, line 576
+ * Called from setPar() method only! // library marker kkossev.deviceProfileLibV4, line 577
+ * Validates the parameter value based on the given dpMap type and scales it if needed. // library marker kkossev.deviceProfileLibV4, line 578
+ * // library marker kkossev.deviceProfileLibV4, line 579
+ * @param dpMap The map containing the parameter type, minimum and maximum values. // library marker kkossev.deviceProfileLibV4, line 580
+ * @param val The value to be validated and scaled. // library marker kkossev.deviceProfileLibV4, line 581
+ * @return The validated and scaled value if it is within the specified range, null otherwise. // library marker kkossev.deviceProfileLibV4, line 582
+ */ // library marker kkossev.deviceProfileLibV4, line 583
+/* groovylint-disable-next-line MethodReturnTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 584
+private def validateAndScaleParameterValue(Map dpMap, String val) { // library marker kkossev.deviceProfileLibV4, line 585
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 586
+    def value              // validated value - integer, floar // library marker kkossev.deviceProfileLibV4, line 587
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 588
+    def scaledValue        // // library marker kkossev.deviceProfileLibV4, line 589
+    //logDebug "validateAndScaleParameterValue: dpMap=${dpMap} val=${val}" // library marker kkossev.deviceProfileLibV4, line 590
+    switch (dpMap.type) { // library marker kkossev.deviceProfileLibV4, line 591
+        case 'number' : // library marker kkossev.deviceProfileLibV4, line 592
+            // TODO - negative values ! // library marker kkossev.deviceProfileLibV4, line 593
+            // TODO - better conversion to integer! // library marker kkossev.deviceProfileLibV4, line 594
+            value = safeToInt(val, 0) // library marker kkossev.deviceProfileLibV4, line 595
+            //scaledValue = value // library marker kkossev.deviceProfileLibV4, line 596
+            // scale the value - added 10/26/2023 also for integer values ! // library marker kkossev.deviceProfileLibV4, line 597
+            if (dpMap.scale != null) { // library marker kkossev.deviceProfileLibV4, line 598
+                scaledValue = (value * dpMap.scale) as Integer // library marker kkossev.deviceProfileLibV4, line 599
+            } // library marker kkossev.deviceProfileLibV4, line 600
+            else { // library marker kkossev.deviceProfileLibV4, line 601
+                scaledValue = value // library marker kkossev.deviceProfileLibV4, line 602
+            } // library marker kkossev.deviceProfileLibV4, line 603
+            break // library marker kkossev.deviceProfileLibV4, line 604
+
+        case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 606
+            value = safeToDouble(val, 0.0) // library marker kkossev.deviceProfileLibV4, line 607
+            // scale the value // library marker kkossev.deviceProfileLibV4, line 608
+            if (dpMap.scale != null) { // library marker kkossev.deviceProfileLibV4, line 609
+                scaledValue = (value * dpMap.scale) as Integer // library marker kkossev.deviceProfileLibV4, line 610
+            } // library marker kkossev.deviceProfileLibV4, line 611
+            else { // library marker kkossev.deviceProfileLibV4, line 612
+                scaledValue = value // library marker kkossev.deviceProfileLibV4, line 613
+            } // library marker kkossev.deviceProfileLibV4, line 614
+            break // library marker kkossev.deviceProfileLibV4, line 615
+
+        case 'bool' : // library marker kkossev.deviceProfileLibV4, line 617
+            if (val == '0' || val == 'false')     { value = scaledValue = 0 } // library marker kkossev.deviceProfileLibV4, line 618
+            else if (val == '1' || val == 'true') { value = scaledValue = 1 } // library marker kkossev.deviceProfileLibV4, line 619
+            else { // library marker kkossev.deviceProfileLibV4, line 620
+                logInfo "bool parameter <b>${val}</b>. value must be one of <b>0 1 false true</b>" // library marker kkossev.deviceProfileLibV4, line 621
+                return null // library marker kkossev.deviceProfileLibV4, line 622
+            } // library marker kkossev.deviceProfileLibV4, line 623
+            break // library marker kkossev.deviceProfileLibV4, line 624
+        case 'enum' : // library marker kkossev.deviceProfileLibV4, line 625
+            // enums are always integer values // library marker kkossev.deviceProfileLibV4, line 626
+            // check if the scaling is different than 1 in dpMap // library marker kkossev.deviceProfileLibV4, line 627
+            logTrace "validateAndScaleParameterValue: enum parameter <b>${val}</b>. dpMap=${dpMap}" // library marker kkossev.deviceProfileLibV4, line 628
+            Integer scale = safeToInt(dpMap.scale) // library marker kkossev.deviceProfileLibV4, line 629
+            if (scale != null && scale != 0 && scale != 1) { // library marker kkossev.deviceProfileLibV4, line 630
+                // we have a float parameter input - convert it to int // library marker kkossev.deviceProfileLibV4, line 631
+                value = safeToDouble(val, -1.0) // library marker kkossev.deviceProfileLibV4, line 632
+                scaledValue = (value * safeToInt(dpMap.scale)) as Integer // library marker kkossev.deviceProfileLibV4, line 633
+            } // library marker kkossev.deviceProfileLibV4, line 634
+            else { // library marker kkossev.deviceProfileLibV4, line 635
+                value = scaledValue = safeToInt(val, -1) // library marker kkossev.deviceProfileLibV4, line 636
+            } // library marker kkossev.deviceProfileLibV4, line 637
+            if (scaledValue == null || scaledValue < 0) { // library marker kkossev.deviceProfileLibV4, line 638
+                // get the keys of dpMap.map as a List // library marker kkossev.deviceProfileLibV4, line 639
+                //List<String> keys = dpMap.map.keySet().toList() // library marker kkossev.deviceProfileLibV4, line 640
+                //logDebug "${device.displayName} validateAndScaleParameterValue: enum parameter <b>${val}</b>. value must be one of <b>${keys}</b>" // library marker kkossev.deviceProfileLibV4, line 641
+                // find the key for the value // library marker kkossev.deviceProfileLibV4, line 642
+                String key = dpMap.map.find { it.value == val }?.key // library marker kkossev.deviceProfileLibV4, line 643
+                logTrace "validateAndScaleParameterValue: enum parameter <b>${val}</b>. key=${key}" // library marker kkossev.deviceProfileLibV4, line 644
+                if (key == null) { // library marker kkossev.deviceProfileLibV4, line 645
+                    logInfo "invalid enum parameter <b>${val}</b>. value must be one of <b>${dpMap.map}</b>" // library marker kkossev.deviceProfileLibV4, line 646
+                    return null // library marker kkossev.deviceProfileLibV4, line 647
+                } // library marker kkossev.deviceProfileLibV4, line 648
+                value = scaledValue = key as Integer // library marker kkossev.deviceProfileLibV4, line 649
+            //return null // library marker kkossev.deviceProfileLibV4, line 650
+            } // library marker kkossev.deviceProfileLibV4, line 651
+            break // library marker kkossev.deviceProfileLibV4, line 652
+        default : // library marker kkossev.deviceProfileLibV4, line 653
+            logWarn "validateAndScaleParameterValue: unsupported dpMap type <b>${parType}</b>" // library marker kkossev.deviceProfileLibV4, line 654
+            return null // library marker kkossev.deviceProfileLibV4, line 655
+    } // library marker kkossev.deviceProfileLibV4, line 656
+    //logTrace "validateAndScaleParameterValue before checking  scaledValue=${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 657
+    // check if the value is within the specified range // library marker kkossev.deviceProfileLibV4, line 658
+    if ((dpMap.min != null && value < dpMap.min) || (dpMap.max != null && value > dpMap.max)) { // library marker kkossev.deviceProfileLibV4, line 659
+        logWarn "${device.displayName} validateAndScaleParameterValue: invalid ${dpMap.name} parameter value <b>${value}</b> (scaled ${scaledValue}). Value must be within ${dpMap.min} and ${dpMap.max}" // library marker kkossev.deviceProfileLibV4, line 660
+        return null // library marker kkossev.deviceProfileLibV4, line 661
+    } // library marker kkossev.deviceProfileLibV4, line 662
+    //logTrace "validateAndScaleParameterValue returning scaledValue=${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 663
+    return scaledValue // library marker kkossev.deviceProfileLibV4, line 664
+} // library marker kkossev.deviceProfileLibV4, line 665
+
+/** // library marker kkossev.deviceProfileLibV4, line 667
+ * Sets the value of a parameter for a device. // library marker kkossev.deviceProfileLibV4, line 668
+ * // library marker kkossev.deviceProfileLibV4, line 669
+ * @param par The parameter name. // library marker kkossev.deviceProfileLibV4, line 670
+ * @param val The parameter value. // library marker kkossev.deviceProfileLibV4, line 671
+ * @return true if the parameter was successfully set, false otherwise. // library marker kkossev.deviceProfileLibV4, line 672
+ */ // library marker kkossev.deviceProfileLibV4, line 673
+public boolean setPar(final String parPar=null, final String val=null ) { // library marker kkossev.deviceProfileLibV4, line 674
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 675
+    //Boolean validated = false // library marker kkossev.deviceProfileLibV4, line 676
+    logDebug "setPar(${parPar}, ${val})" // library marker kkossev.deviceProfileLibV4, line 677
+    if (DEVICE?.preferences == null || DEVICE?.preferences == [:]) { return false } // library marker kkossev.deviceProfileLibV4, line 678
+    if (parPar == null /*|| !(par in getValidParsPerModel())*/) { logInfo "setPar: 'parameter' must be one of these : ${getValidParsPerModel()}"; return false } // library marker kkossev.deviceProfileLibV4, line 679
+    String par = parPar.trim() // library marker kkossev.deviceProfileLibV4, line 680
+    Map dpMap = getPreferencesMapByName(par, false)                                   // get the map for the parameter // library marker kkossev.deviceProfileLibV4, line 681
+    if ( dpMap == null || dpMap == [:]) { logInfo "setPar: tuyaDPs map not found for parameter <b>${par}</b>"; return false } // library marker kkossev.deviceProfileLibV4, line 682
+    if (val == null) { logInfo "setPar: 'value' must be specified for parameter <b>${par}</b> in the range ${dpMap.min} to ${dpMap.max}"; return false } // library marker kkossev.deviceProfileLibV4, line 683
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 684
+    def scaledValue = validateAndScaleParameterValue(dpMap, val as String)      // convert the val to the correct type and scale it if needed // library marker kkossev.deviceProfileLibV4, line 685
+    if (scaledValue == null) { // library marker kkossev.deviceProfileLibV4, line 686
+        log.trace "$dpMap  ${dpMap.map}" // library marker kkossev.deviceProfileLibV4, line 687
+        String helpTxt = "setPar: invalid parameter ${par} value <b>${val}</b>." // library marker kkossev.deviceProfileLibV4, line 688
+        if (dpMap.min != null && dpMap.max != null) { helpTxt += " Must be in the range ${dpMap.min} to ${dpMap.max}" } // library marker kkossev.deviceProfileLibV4, line 689
+        if (dpMap.map != null) { helpTxt += " Must be one of ${dpMap.map}" } // library marker kkossev.deviceProfileLibV4, line 690
+        logInfo helpTxt // library marker kkossev.deviceProfileLibV4, line 691
+        return false // library marker kkossev.deviceProfileLibV4, line 692
+    } // library marker kkossev.deviceProfileLibV4, line 693
+
+    // if there is a dedicated set function, use it // library marker kkossev.deviceProfileLibV4, line 695
+    String capitalizedFirstChar = par[0].toUpperCase() + par[1..-1] // library marker kkossev.deviceProfileLibV4, line 696
+    String customSetFunction = "customSet${capitalizedFirstChar}" // library marker kkossev.deviceProfileLibV4, line 697
+    if (this.respondsTo(customSetFunction)) { // library marker kkossev.deviceProfileLibV4, line 698
+        logDebug "setPar: found customSetFunction=${setFunction}, scaledValue=${scaledValue}  (val=${val})" // library marker kkossev.deviceProfileLibV4, line 699
+        // execute the customSetFunction // library marker kkossev.deviceProfileLibV4, line 700
+        try { cmds = "$customSetFunction"(scaledValue) } // library marker kkossev.deviceProfileLibV4, line 701
+        catch (e) { logWarn "setPar: Exception caught while processing <b>$customSetFunction</b>(<b>$scaledValue</b>) (val=${val})) : '${e}'" ; return false } // library marker kkossev.deviceProfileLibV4, line 702
+        logDebug "customSetFunction result is ${cmds}" // library marker kkossev.deviceProfileLibV4, line 703
+        if (cmds != null && cmds != []) { // library marker kkossev.deviceProfileLibV4, line 704
+            logInfo "setPar: (1) successfluly executed setPar <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 705
+            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 706
+            return true // library marker kkossev.deviceProfileLibV4, line 707
+        } // library marker kkossev.deviceProfileLibV4, line 708
+        else { // library marker kkossev.deviceProfileLibV4, line 709
+            logWarn "setPar: customSetFunction <b>$customSetFunction</b>(<b>$scaledValue</b>) returned null or empty list" // library marker kkossev.deviceProfileLibV4, line 710
+        // continue with the default processing // library marker kkossev.deviceProfileLibV4, line 711
+        } // library marker kkossev.deviceProfileLibV4, line 712
+    } // library marker kkossev.deviceProfileLibV4, line 713
+    if (isVirtual()) { // library marker kkossev.deviceProfileLibV4, line 714
+        // set a virtual attribute // library marker kkossev.deviceProfileLibV4, line 715
+        /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 716
+        def valMiscType // library marker kkossev.deviceProfileLibV4, line 717
+        logDebug "setPar: found virtual attribute ${par} value ${val}" // library marker kkossev.deviceProfileLibV4, line 718
+        if (dpMap.type == 'enum') { // library marker kkossev.deviceProfileLibV4, line 719
+            // find the key for the value // library marker kkossev.deviceProfileLibV4, line 720
+            String key = dpMap.map.find { it.value == val }?.key // library marker kkossev.deviceProfileLibV4, line 721
+            logTrace "setPar: enum parameter <b>${val}</b>. key=${key}" // library marker kkossev.deviceProfileLibV4, line 722
+            if (key == null) { // library marker kkossev.deviceProfileLibV4, line 723
+                logInfo "setPar: invalid virtual enum parameter <b>${val}</b>. value must be one of <b>${dpMap.map}</b>" // library marker kkossev.deviceProfileLibV4, line 724
+                return false // library marker kkossev.deviceProfileLibV4, line 725
+            } // library marker kkossev.deviceProfileLibV4, line 726
+            valMiscType = dpMap.map[key as String] // library marker kkossev.deviceProfileLibV4, line 727
+            logTrace "setPar: enum parameter <b>${val}</b>. key=${key} valMiscType=${valMiscType} dpMap.map=${dpMap.map}" // library marker kkossev.deviceProfileLibV4, line 728
+            device.updateSetting("$par", [value:key as String, type:dpMap.type]) // library marker kkossev.deviceProfileLibV4, line 729
+        } // library marker kkossev.deviceProfileLibV4, line 730
+        else { // library marker kkossev.deviceProfileLibV4, line 731
+            valMiscType = val // library marker kkossev.deviceProfileLibV4, line 732
+            device.updateSetting("$par", [value:valMiscType, type:dpMap.type]) // library marker kkossev.deviceProfileLibV4, line 733
+        } // library marker kkossev.deviceProfileLibV4, line 734
+        String descriptionText = "${par} set to ${valMiscType}${dpMap.unit ?: ''} [virtual]" // library marker kkossev.deviceProfileLibV4, line 735
+        sendEvent(name:par, value:valMiscType, unit:dpMap.unit ?: '', isDigital: true) // library marker kkossev.deviceProfileLibV4, line 736
+        logInfo descriptionText // library marker kkossev.deviceProfileLibV4, line 737
+        return true // library marker kkossev.deviceProfileLibV4, line 738
+    } // library marker kkossev.deviceProfileLibV4, line 739
+
+    // check whether this is a tuya DP or a cluster:attribute parameter // library marker kkossev.deviceProfileLibV4, line 741
+    boolean isTuyaDP // library marker kkossev.deviceProfileLibV4, line 742
+
+    /* groovylint-disable-next-line Instanceof */ // library marker kkossev.deviceProfileLibV4, line 744
+    try { isTuyaDP = dpMap.dp instanceof Number } // library marker kkossev.deviceProfileLibV4, line 745
+    catch (e) { logWarn"setPar: (1) exception ${e} caught while checking isNumber() preference ${preference}" ; isTuyaDP = false } // library marker kkossev.deviceProfileLibV4, line 746
+    if (dpMap.dp != null && isTuyaDP) { // library marker kkossev.deviceProfileLibV4, line 747
+        // Tuya DP // library marker kkossev.deviceProfileLibV4, line 748
+        cmds = sendTuyaParameter(dpMap,  par, scaledValue) // library marker kkossev.deviceProfileLibV4, line 749
+        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 750
+            logWarn "setPar: sendTuyaParameter par ${par} scaledValue ${scaledValue} returned null or empty list" // library marker kkossev.deviceProfileLibV4, line 751
+            return false // library marker kkossev.deviceProfileLibV4, line 752
+        } // library marker kkossev.deviceProfileLibV4, line 753
+        else { // library marker kkossev.deviceProfileLibV4, line 754
+            logInfo "setPar: (2) sending parameter <b>$par</b> (<b>$val</b> (scaledValue=${scaledValue}))" // library marker kkossev.deviceProfileLibV4, line 755
+            sendZigbeeCommands(cmds) // library marker kkossev.deviceProfileLibV4, line 756
+            return true // library marker kkossev.deviceProfileLibV4, line 757
+        } // library marker kkossev.deviceProfileLibV4, line 758
+    } // library marker kkossev.deviceProfileLibV4, line 759
+    else if (dpMap.at != null) { // library marker kkossev.deviceProfileLibV4, line 760
+        // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 761
+        logDebug "setPar: found at=${dpMap.at} dt=${dpMap.dt} mfgCode=${dpMap.mfgCode} scaledValue=${scaledValue}  (val=${val})" // library marker kkossev.deviceProfileLibV4, line 762
+        int signedIntScaled = convertSignedInts(scaledValue, dpMap) // library marker kkossev.deviceProfileLibV4, line 763
+        cmds = zclWriteAttribute(dpMap, signedIntScaled) // library marker kkossev.deviceProfileLibV4, line 764
+        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 765
+            logWarn "setPar: failed to write cluster:attribute ${dpMap.at} value ${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 766
+            return false // library marker kkossev.deviceProfileLibV4, line 767
+        } // library marker kkossev.deviceProfileLibV4, line 768
+    } // library marker kkossev.deviceProfileLibV4, line 769
+    else { logWarn "setPar: invalid dp or at value <b>${dpMap.dp}</b> for parameter <b>${par}</b>" ; return false } // library marker kkossev.deviceProfileLibV4, line 770
+    logInfo "setPar: (3) successfluly executed setPar <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 771
+    sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 772
+    return true // library marker kkossev.deviceProfileLibV4, line 773
+} // library marker kkossev.deviceProfileLibV4, line 774
+
+// function to send a Tuya command to data point taken from dpMap with value tuyaValue and type taken from dpMap // library marker kkossev.deviceProfileLibV4, line 776
+// TODO - reuse it !!! // library marker kkossev.deviceProfileLibV4, line 777
+/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 778
+public List<String> sendTuyaParameter( Map dpMap, String par, tuyaValue) { // library marker kkossev.deviceProfileLibV4, line 779
+    //logDebug "sendTuyaParameter: trying to send parameter ${par} value ${tuyaValue}" // library marker kkossev.deviceProfileLibV4, line 780
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 781
+    if (dpMap == null) { logWarn "sendTuyaParameter: tuyaDPs map not found for parameter <b>${par}</b>" ; return [] } // library marker kkossev.deviceProfileLibV4, line 782
+    String dp = zigbee.convertToHexString(dpMap.dp, 2) // library marker kkossev.deviceProfileLibV4, line 783
+    if (dpMap.dp <= 0 || dpMap.dp >= 256) { // library marker kkossev.deviceProfileLibV4, line 784
+        logWarn "sendTuyaParameter: invalid dp <b>${dpMap.dp}</b> for parameter <b>${par}</b>" // library marker kkossev.deviceProfileLibV4, line 785
+        return [] // library marker kkossev.deviceProfileLibV4, line 786
+    } // library marker kkossev.deviceProfileLibV4, line 787
+    String dpType // library marker kkossev.deviceProfileLibV4, line 788
+    if (dpMap.dt == null) { // library marker kkossev.deviceProfileLibV4, line 789
+        dpType = dpMap.type == 'bool' ? DP_TYPE_BOOL : dpMap.type == 'enum' ? DP_TYPE_ENUM : (dpMap.type in ['value', 'number', 'decimal']) ? DP_TYPE_VALUE : null // library marker kkossev.deviceProfileLibV4, line 790
+    } // library marker kkossev.deviceProfileLibV4, line 791
+    else { // library marker kkossev.deviceProfileLibV4, line 792
+        dpType = dpMap.dt // "01" - bool, "02" - enum, "03" - value // library marker kkossev.deviceProfileLibV4, line 793
+    } // library marker kkossev.deviceProfileLibV4, line 794
+    if (dpType == null) { // library marker kkossev.deviceProfileLibV4, line 795
+        logWarn "sendTuyaParameter: invalid dpType <b>${dpMap.type}</b> for parameter <b>${par}</b>" // library marker kkossev.deviceProfileLibV4, line 796
+        return [] // library marker kkossev.deviceProfileLibV4, line 797
+    } // library marker kkossev.deviceProfileLibV4, line 798
+    // sendTuyaCommand // library marker kkossev.deviceProfileLibV4, line 799
+    String dpValHex = dpType == DP_TYPE_VALUE ? zigbee.convertToHexString(tuyaValue as int, 8) : zigbee.convertToHexString(tuyaValue as int, 2) // library marker kkossev.deviceProfileLibV4, line 800
+    logDebug "sendTuyaParameter: sending parameter ${par} dpValHex ${dpValHex} (raw=${tuyaValue}) Tuya dp=${dp} dpType=${dpType} " // library marker kkossev.deviceProfileLibV4, line 801
+    if (dpMap.tuyaCmd != null ) { // library marker kkossev.deviceProfileLibV4, line 802
+        cmds = sendTuyaCommand( dp, dpType, dpValHex, dpMap.tuyaCmd as int) // library marker kkossev.deviceProfileLibV4, line 803
+    } // library marker kkossev.deviceProfileLibV4, line 804
+    else { // library marker kkossev.deviceProfileLibV4, line 805
+        cmds = sendTuyaCommand( dp, dpType, dpValHex) // library marker kkossev.deviceProfileLibV4, line 806
+    } // library marker kkossev.deviceProfileLibV4, line 807
+    return cmds // library marker kkossev.deviceProfileLibV4, line 808
+} // library marker kkossev.deviceProfileLibV4, line 809
+
+private int convertSignedInts(int val, Map dpMap) { // library marker kkossev.deviceProfileLibV4, line 811
+    if (dpMap.dt == '0x28') { // library marker kkossev.deviceProfileLibV4, line 812
+        if (val > 127) { return (val as int) - 256 } // library marker kkossev.deviceProfileLibV4, line 813
+        else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 814
+    } // library marker kkossev.deviceProfileLibV4, line 815
+    else if (dpMap.dt == '0x29') { // library marker kkossev.deviceProfileLibV4, line 816
+        if (val > 32767) { return (val as int) - 65536 } // library marker kkossev.deviceProfileLibV4, line 817
+        else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 818
+    } // library marker kkossev.deviceProfileLibV4, line 819
+    else { return (val as int) } // library marker kkossev.deviceProfileLibV4, line 820
+} // library marker kkossev.deviceProfileLibV4, line 821
+
+/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 823
+public boolean sendAttribute(String par=null, val=null ) { // library marker kkossev.deviceProfileLibV4, line 824
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 825
+    //Boolean validated = false // library marker kkossev.deviceProfileLibV4, line 826
+    logDebug "sendAttribute(${par}, ${val})" // library marker kkossev.deviceProfileLibV4, line 827
+    if (par == null || DEVICE?.preferences == null || DEVICE?.preferences == [:]) { logDebug 'DEVICE.preferences is empty!' ; return false } // library marker kkossev.deviceProfileLibV4, line 828
+
+    Map dpMap = getAttributesMap(par, false)                                   // get the map for the attribute // library marker kkossev.deviceProfileLibV4, line 830
+    l//log.trace "sendAttribute: dpMap=${dpMap}" // library marker kkossev.deviceProfileLibV4, line 831
+    if (dpMap == null || dpMap?.isEmpty()) { logWarn "sendAttribute: map not found for parameter <b>${par}</b>"; return false } // library marker kkossev.deviceProfileLibV4, line 832
+    if (val == null) { logWarn "sendAttribute: 'value' must be specified for parameter <b>${par}</b> in the range ${dpMap.min} to ${dpMap.max}"; return false } // library marker kkossev.deviceProfileLibV4, line 833
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 834
+    def scaledValue = validateAndScaleParameterValue(dpMap, val as String)      // convert the val to the correct type and scale it if needed // library marker kkossev.deviceProfileLibV4, line 835
+    if (scaledValue == null) { logWarn "sendAttribute: invalid parameter value <b>${val}</b>. Must be in the range ${dpMap.min} to ${dpMap.max}"; return false } // library marker kkossev.deviceProfileLibV4, line 836
+    logDebug "sendAttribute: parameter ${par} value ${val}, type ${dpMap.type} validated and scaled to ${scaledValue} type=${dpMap.type}" // library marker kkossev.deviceProfileLibV4, line 837
+    // if there is a dedicated set function, use it // library marker kkossev.deviceProfileLibV4, line 838
+    String capitalizedFirstChar = par[0].toUpperCase() + par[1..-1] // library marker kkossev.deviceProfileLibV4, line 839
+    String customSetFunction = "customSet${capitalizedFirstChar}" // library marker kkossev.deviceProfileLibV4, line 840
+    if (this.respondsTo(customSetFunction) /*&& !(customSetFunction in ["setHeatingSetpoint", "setCoolingSetpoint", "setThermostatMode"])*/) { // library marker kkossev.deviceProfileLibV4, line 841
+        logDebug "sendAttribute: found customSetFunction=${customSetFunction}, scaledValue=${scaledValue}  (val=${val})" // library marker kkossev.deviceProfileLibV4, line 842
+        // execute the customSetFunction // library marker kkossev.deviceProfileLibV4, line 843
+        try { // library marker kkossev.deviceProfileLibV4, line 844
+            cmds = "$customSetFunction"(scaledValue) // library marker kkossev.deviceProfileLibV4, line 845
+        } // library marker kkossev.deviceProfileLibV4, line 846
+        catch (e) { // library marker kkossev.deviceProfileLibV4, line 847
+            logWarn "sendAttribute: Exception '${e}'caught while processing <b>$customSetFunction</b>(<b>$scaledValue</b>) (val=${val}))" // library marker kkossev.deviceProfileLibV4, line 848
+            return false // library marker kkossev.deviceProfileLibV4, line 849
+        } // library marker kkossev.deviceProfileLibV4, line 850
+        logDebug "customSetFunction result is ${cmds}" // library marker kkossev.deviceProfileLibV4, line 851
+        if (cmds != null && cmds != []) { // library marker kkossev.deviceProfileLibV4, line 852
+            logDebug "sendAttribute: successfluly executed sendAttribute <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 853
+            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 854
+            return true // library marker kkossev.deviceProfileLibV4, line 855
+        } // library marker kkossev.deviceProfileLibV4, line 856
+        else { // library marker kkossev.deviceProfileLibV4, line 857
+            logDebug "sendAttribute: customSetFunction <b>$customSetFunction</b>(<b>$scaledValue</b>) returned null or empty list, continue with the default processing" // library marker kkossev.deviceProfileLibV4, line 858
+        // continue with the default processing // library marker kkossev.deviceProfileLibV4, line 859
+        } // library marker kkossev.deviceProfileLibV4, line 860
+    } // library marker kkossev.deviceProfileLibV4, line 861
+    else { // library marker kkossev.deviceProfileLibV4, line 862
+        logDebug "sendAttribute: SKIPPED customSetFunction ${customSetFunction}, continue with the default processing" // library marker kkossev.deviceProfileLibV4, line 863
+    } // library marker kkossev.deviceProfileLibV4, line 864
+    // check whether this is a tuya DP or a cluster:attribute parameter or a virtual device // library marker kkossev.deviceProfileLibV4, line 865
+    if (isVirtual()) { // library marker kkossev.deviceProfileLibV4, line 866
+        // send a virtual attribute // library marker kkossev.deviceProfileLibV4, line 867
+        logDebug "sendAttribute: found virtual attribute ${par} value ${val}" // library marker kkossev.deviceProfileLibV4, line 868
+        // patch !! // library marker kkossev.deviceProfileLibV4, line 869
+        if (par == 'heatingSetpoint') { // library marker kkossev.deviceProfileLibV4, line 870
+            sendHeatingSetpointEvent(val) // library marker kkossev.deviceProfileLibV4, line 871
+        } // library marker kkossev.deviceProfileLibV4, line 872
+        else { // library marker kkossev.deviceProfileLibV4, line 873
+            String descriptionText = "${par} is ${val} [virtual]" // library marker kkossev.deviceProfileLibV4, line 874
+            sendEvent(name:par, value:val, isDigital: true) // library marker kkossev.deviceProfileLibV4, line 875
+            logInfo descriptionText // library marker kkossev.deviceProfileLibV4, line 876
+        } // library marker kkossev.deviceProfileLibV4, line 877
+        return true // library marker kkossev.deviceProfileLibV4, line 878
+    } // library marker kkossev.deviceProfileLibV4, line 879
+    else { // library marker kkossev.deviceProfileLibV4, line 880
+        logTrace "sendAttribute: not a virtual device (device.controllerType = ${device.controllerType}), continue " // library marker kkossev.deviceProfileLibV4, line 881
+    } // library marker kkossev.deviceProfileLibV4, line 882
+    boolean isTuyaDP // library marker kkossev.deviceProfileLibV4, line 883
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 884
+    def preference = dpMap.dp   // TODO - remove it? // library marker kkossev.deviceProfileLibV4, line 885
+    try { // library marker kkossev.deviceProfileLibV4, line 886
+        isTuyaDP = dpMap.dp instanceof Number       // check if dpMap.dp is a number // library marker kkossev.deviceProfileLibV4, line 887
+    } // library marker kkossev.deviceProfileLibV4, line 888
+    catch (e) { // library marker kkossev.deviceProfileLibV4, line 889
+        if (debug) { log.warn "sendAttribute: exception ${e} caught while checking isNumber() preference ${preference}" } // library marker kkossev.deviceProfileLibV4, line 890
+        return false // library marker kkossev.deviceProfileLibV4, line 891
+    } // library marker kkossev.deviceProfileLibV4, line 892
+    if (dpMap.dp != null && isTuyaDP) { // library marker kkossev.deviceProfileLibV4, line 893
+        // Tuya DP // library marker kkossev.deviceProfileLibV4, line 894
+        cmds = sendTuyaParameter(dpMap,  par, scaledValue) // library marker kkossev.deviceProfileLibV4, line 895
+        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 896
+            logWarn "sendAttribute: sendTuyaParameter par ${par} scaledValue ${scaledValue} returned null or empty list" // library marker kkossev.deviceProfileLibV4, line 897
+            return false // library marker kkossev.deviceProfileLibV4, line 898
+        } // library marker kkossev.deviceProfileLibV4, line 899
+        else { // library marker kkossev.deviceProfileLibV4, line 900
+            logDebug "sendAttribute: successfluly executed sendAttribute <b>$customSetFunction</b>(<b>$val</b> (scaledValue=${scaledValue}))" // library marker kkossev.deviceProfileLibV4, line 901
+            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 902
+            return true // library marker kkossev.deviceProfileLibV4, line 903
+        } // library marker kkossev.deviceProfileLibV4, line 904
+    } // library marker kkossev.deviceProfileLibV4, line 905
+    /* groovylint-disable-next-line EmptyIfStatement */ // library marker kkossev.deviceProfileLibV4, line 906
+    else if (dpMap.at != null && dpMap.at == 'virtual') { // library marker kkossev.deviceProfileLibV4, line 907
+    // send a virtual attribute // library marker kkossev.deviceProfileLibV4, line 908
+    } // library marker kkossev.deviceProfileLibV4, line 909
+    else if (dpMap.at != null) { // library marker kkossev.deviceProfileLibV4, line 910
+        // cluster:attribute // library marker kkossev.deviceProfileLibV4, line 911
+        cmds = zclWriteAttribute(dpMap, scaledValue) // library marker kkossev.deviceProfileLibV4, line 912
+        if (cmds == null || cmds == []) { // library marker kkossev.deviceProfileLibV4, line 913
+            logWarn "sendAttribute: failed to write cluster:attribute ${dpMap.at} value ${scaledValue}" // library marker kkossev.deviceProfileLibV4, line 914
+            return false // library marker kkossev.deviceProfileLibV4, line 915
+        } // library marker kkossev.deviceProfileLibV4, line 916
+    } // library marker kkossev.deviceProfileLibV4, line 917
+    else { // library marker kkossev.deviceProfileLibV4, line 918
+        logWarn "sendAttribute: invalid dp or at value <b>${dpMap.dp}</b> for parameter <b>${par}</b>" // library marker kkossev.deviceProfileLibV4, line 919
+        return false // library marker kkossev.deviceProfileLibV4, line 920
+    } // library marker kkossev.deviceProfileLibV4, line 921
+    logDebug "sendAttribute: successfluly executed sendAttribute <b>$customSetFunction</b>(<b>$scaledValue</b>)" // library marker kkossev.deviceProfileLibV4, line 922
+    sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 923
+    return true // library marker kkossev.deviceProfileLibV4, line 924
+} // library marker kkossev.deviceProfileLibV4, line 925
+
+@Field static Map debugCommandsMap = ['printFingerprintsV4':'', 'printPreferences':'', 'resetStats':'', 'updateAllPreferences': '', 'resetPreferencesToDefaults': '', 'initialize': '', 'validateAndFixPreferences': '', 'profilesV4info': '', 'clearProfilesCache': 'clearProfilesCacheInfo'] // library marker kkossev.deviceProfileLibV4, line 927
+
+/** // library marker kkossev.deviceProfileLibV4, line 929
+ * SENDS a list of Zigbee commands to be sent to the device. // library marker kkossev.deviceProfileLibV4, line 930
+ * @param command - The command to send. Must be one of the commands defined in the DEVICE.commands map. // library marker kkossev.deviceProfileLibV4, line 931
+ * @param val     - The value to send with the command, can be null. // library marker kkossev.deviceProfileLibV4, line 932
+ * @return true on success, false otherwise. // library marker kkossev.deviceProfileLibV4, line 933
+ */ // library marker kkossev.deviceProfileLibV4, line 934
+public boolean sendCommand(final String command_orig=null, final String val_orig=null) { // library marker kkossev.deviceProfileLibV4, line 935
+    //logDebug "sending command ${command}(${val}))" // library marker kkossev.deviceProfileLibV4, line 936
+    final String command = command_orig?.trim() // library marker kkossev.deviceProfileLibV4, line 937
+    final String val = val_orig?.trim() // library marker kkossev.deviceProfileLibV4, line 938
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 939
+
+    // Hidden command to enable/disable debug commands dynamically // library marker kkossev.deviceProfileLibV4, line 941
+    if (command == '_DEBUG') { // library marker kkossev.deviceProfileLibV4, line 942
+        if (val in ['true', '1']) { _DEBUG = true; logInfo "Debug commands ENABLED via _DEBUG command"; return true } // library marker kkossev.deviceProfileLibV4, line 943
+        else if (val in ['false', '0']) { _DEBUG = false; logInfo "Debug commands DISABLED via _DEBUG command"; return true } // library marker kkossev.deviceProfileLibV4, line 944
+        else { logWarn "_DEBUG command requires value: true/false or 1/0"; return false } // library marker kkossev.deviceProfileLibV4, line 945
+    } // library marker kkossev.deviceProfileLibV4, line 946
+    Map supportedCommandsMap = DEVICE?.commands as Map ?: [:] // library marker kkossev.deviceProfileLibV4, line 947
+
+    if (_DEBUG || settings.logEnable) { supportedCommandsMap += debugCommandsMap } // library marker kkossev.deviceProfileLibV4, line 949
+    if (supportedCommandsMap?.isEmpty()) { logInfo "sendCommand: no commands defined for device profile ${getDeviceProfile()} !"; return false } // library marker kkossev.deviceProfileLibV4, line 950
+
+    // Create supportedCommandsList based on the same condition // library marker kkossev.deviceProfileLibV4, line 952
+    List supportedCommandsList // library marker kkossev.deviceProfileLibV4, line 953
+    if (_DEBUG || settings.logEnable) { // library marker kkossev.deviceProfileLibV4, line 954
+        supportedCommandsList = supportedCommandsMap.keySet() as List // library marker kkossev.deviceProfileLibV4, line 955
+    } else { // library marker kkossev.deviceProfileLibV4, line 956
+        supportedCommandsList = DEVICE?.commands?.keySet() as List ?: [] // library marker kkossev.deviceProfileLibV4, line 957
+    } // library marker kkossev.deviceProfileLibV4, line 958
+
+    // check if the command is defined in the supported commands // library marker kkossev.deviceProfileLibV4, line 960
+    if (command == null || !(command in supportedCommandsList)) { // library marker kkossev.deviceProfileLibV4, line 961
+        logInfo "sendCommand: the command <b>${(command ?: '')}</b> for device profile '${DEVICE?.description}' must be one of these : ${supportedCommandsList}" // library marker kkossev.deviceProfileLibV4, line 962
+        return false // library marker kkossev.deviceProfileLibV4, line 963
+    } // library marker kkossev.deviceProfileLibV4, line 964
+
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 966
+    def func, funcResult // library marker kkossev.deviceProfileLibV4, line 967
+    try { // library marker kkossev.deviceProfileLibV4, line 968
+        // Search in the merged supportedCommandsMap (includes debug commands when enabled) // library marker kkossev.deviceProfileLibV4, line 969
+        func = supportedCommandsMap.find { it.key == command }.value // library marker kkossev.deviceProfileLibV4, line 970
+        // added 01/25/2025 : the commands now can be shortened // library marker kkossev.deviceProfileLibV4, line 971
+        if (func == null || func == '') { // library marker kkossev.deviceProfileLibV4, line 972
+            func = command // library marker kkossev.deviceProfileLibV4, line 973
+        } // library marker kkossev.deviceProfileLibV4, line 974
+        if (val != null && val != '') { // library marker kkossev.deviceProfileLibV4, line 975
+            logInfo "executed <b>$func</b>($val)" // library marker kkossev.deviceProfileLibV4, line 976
+            funcResult = "${func}"(val) // library marker kkossev.deviceProfileLibV4, line 977
+        } // library marker kkossev.deviceProfileLibV4, line 978
+        else { // library marker kkossev.deviceProfileLibV4, line 979
+            logInfo "executed <b>$func</b>()" // library marker kkossev.deviceProfileLibV4, line 980
+            funcResult = "${func}"() // library marker kkossev.deviceProfileLibV4, line 981
+        } // library marker kkossev.deviceProfileLibV4, line 982
+    } // library marker kkossev.deviceProfileLibV4, line 983
+    catch (e) { // library marker kkossev.deviceProfileLibV4, line 984
+        logWarn "sendCommand: Exception '${e}' caught while processing <b>$func</b>(${val})" // library marker kkossev.deviceProfileLibV4, line 985
+        return false // library marker kkossev.deviceProfileLibV4, line 986
+    } // library marker kkossev.deviceProfileLibV4, line 987
+    // funcResult is expected to be list of commands to be sent to the device, but can also return boolean or null // library marker kkossev.deviceProfileLibV4, line 988
+    // check if the result is a list of commands // library marker kkossev.deviceProfileLibV4, line 989
+    /* groovylint-disable-next-line Instanceof */ // library marker kkossev.deviceProfileLibV4, line 990
+    if (funcResult instanceof List) { // library marker kkossev.deviceProfileLibV4, line 991
+        cmds = funcResult // library marker kkossev.deviceProfileLibV4, line 992
+        if (cmds != null && cmds != []) { // library marker kkossev.deviceProfileLibV4, line 993
+            sendZigbeeCommands( cmds ) // library marker kkossev.deviceProfileLibV4, line 994
+        } // library marker kkossev.deviceProfileLibV4, line 995
+    } // library marker kkossev.deviceProfileLibV4, line 996
+    else if (funcResult == null) { // library marker kkossev.deviceProfileLibV4, line 997
+        return false // library marker kkossev.deviceProfileLibV4, line 998
+    } // library marker kkossev.deviceProfileLibV4, line 999
+     else { // library marker kkossev.deviceProfileLibV4, line 1000
+        logDebug "sendCommand: <b>$func</b>(${val}) returned <b>${funcResult}</b> instead of a list of commands!" // library marker kkossev.deviceProfileLibV4, line 1001
+        return false // library marker kkossev.deviceProfileLibV4, line 1002
+    } // library marker kkossev.deviceProfileLibV4, line 1003
+    return true // library marker kkossev.deviceProfileLibV4, line 1004
+} // library marker kkossev.deviceProfileLibV4, line 1005
+
+/** // library marker kkossev.deviceProfileLibV4, line 1007
+ * This method takes a string parameter and a boolean debug flag as input and returns a map containing the input details. // library marker kkossev.deviceProfileLibV4, line 1008
+ * The method checks if the input parameter is defined in the device preferences and returns null if it is not. // library marker kkossev.deviceProfileLibV4, line 1009
+ * It then checks if the input parameter is a boolean value and skips it if it is. // library marker kkossev.deviceProfileLibV4, line 1010
+ * The method also checks if the input parameter is a number and sets the isTuyaDP flag accordingly. // library marker kkossev.deviceProfileLibV4, line 1011
+ * If the input parameter is read-only, the method returns null. // library marker kkossev.deviceProfileLibV4, line 1012
+ * The method then populates the input map with the name, type, title, description, range, options, and default value of the input parameter. // library marker kkossev.deviceProfileLibV4, line 1013
+ * If the input parameter type is not supported, the method returns null. // library marker kkossev.deviceProfileLibV4, line 1014
+ * @param param The input parameter to be checked. // library marker kkossev.deviceProfileLibV4, line 1015
+ * @param debug A boolean flag indicating whether to log debug messages or not. // library marker kkossev.deviceProfileLibV4, line 1016
+ * @return A map containing the input details. // library marker kkossev.deviceProfileLibV4, line 1017
+ */ // library marker kkossev.deviceProfileLibV4, line 1018
+public Map inputIt(String paramPar, boolean debug = false) { // library marker kkossev.deviceProfileLibV4, line 1019
+    String param = paramPar.trim() // library marker kkossev.deviceProfileLibV4, line 1020
+    Map input = [:] // library marker kkossev.deviceProfileLibV4, line 1021
+    Map foundMap = [:] // library marker kkossev.deviceProfileLibV4, line 1022
+    if (!(param in DEVICE?.preferences)) { if (debug) { log.warn "inputIt: preference ${param} not defined for this device!" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 1023
+    Object preference // library marker kkossev.deviceProfileLibV4, line 1024
+    try { preference = DEVICE?.preferences["$param"] } // library marker kkossev.deviceProfileLibV4, line 1025
+    catch (e) { if (debug) { log.warn "inputIt: exception ${e} caught while parsing preference ${param} value ${preference}" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 1026
+    //  check for boolean values // library marker kkossev.deviceProfileLibV4, line 1027
+    try { if (preference in [true, false]) { if (debug) { log.warn "inputIt: preference ${param} is boolean value ${preference} - skipping it for now!" } ; return [:] } } // library marker kkossev.deviceProfileLibV4, line 1028
+    catch (e) { if (debug) { log.warn "inputIt: exception ${e} caught while checking for boolean values preference ${param} value ${preference}" } ; return [:] } // library marker kkossev.deviceProfileLibV4, line 1029
+    /* // library marker kkossev.deviceProfileLibV4, line 1030
+    // TODO - check if this is neccessary? isTuyaDP is not defined! // library marker kkossev.deviceProfileLibV4, line 1031
+    try { isTuyaDP = preference.isNumber() } // library marker kkossev.deviceProfileLibV4, line 1032
+    catch (e) { if (debug) { log.warn "inputIt: exception ${e} caught while checking isNumber() preference ${param} value ${preference}" } ; return [:]  } // library marker kkossev.deviceProfileLibV4, line 1033
+    */ // library marker kkossev.deviceProfileLibV4, line 1034
+    //if (debug) log.debug "inputIt: preference ${param} found. value is ${preference} isTuyaDP=${isTuyaDP}" // library marker kkossev.deviceProfileLibV4, line 1035
+    foundMap = getPreferencesMapByName(param) // library marker kkossev.deviceProfileLibV4, line 1036
+    //if (debug) log.debug "foundMap = ${foundMap}" // library marker kkossev.deviceProfileLibV4, line 1037
+    if (foundMap == null || foundMap?.isEmpty()) { if (debug) { log.warn "inputIt: map not found for param '${param}'!" } ; return [:]  } // library marker kkossev.deviceProfileLibV4, line 1038
+    if (foundMap.rw != 'rw') { if (debug) { log.warn "inputIt: param '${param}' is read only!" } ; return [:]  } // library marker kkossev.deviceProfileLibV4, line 1039
+    if (foundMap.advanced != null && foundMap.advanced == true && settings.advancedOptions != true) { // library marker kkossev.deviceProfileLibV4, line 1040
+        if (debug) { log.debug "inputIt: param '${param}' is advanced!" } // library marker kkossev.deviceProfileLibV4, line 1041
+        return [:] // library marker kkossev.deviceProfileLibV4, line 1042
+    } // library marker kkossev.deviceProfileLibV4, line 1043
+    input.name = foundMap.name // library marker kkossev.deviceProfileLibV4, line 1044
+    input.type = foundMap.type    // bool, enum, number, decimal // library marker kkossev.deviceProfileLibV4, line 1045
+    input.title = foundMap.title // library marker kkossev.deviceProfileLibV4, line 1046
+    //input.description = (foundMap.description ?: foundMap.title)?.replaceAll(/<\/?b>/, '')  // if description is not defined, use the title // library marker kkossev.deviceProfileLibV4, line 1047
+    input.description = foundMap.description ?: ''   // if description is not defined, skip it // library marker kkossev.deviceProfileLibV4, line 1048
+    if (input.type in ['number', 'decimal']) { // library marker kkossev.deviceProfileLibV4, line 1049
+        if (foundMap.min != null && foundMap.max != null) { // library marker kkossev.deviceProfileLibV4, line 1050
+            //input.range = "${foundMap.min}..${foundMap.max}" // library marker kkossev.deviceProfileLibV4, line 1051
+            input.range = "${Math.floor(foundMap.min) as int}..${Math.ceil(foundMap.max) as int}" // library marker kkossev.deviceProfileLibV4, line 1052
+        } // library marker kkossev.deviceProfileLibV4, line 1053
+        if (input.range != null && input.description != null) { // library marker kkossev.deviceProfileLibV4, line 1054
+            if (input.description != '') { input.description += '<br>' } // library marker kkossev.deviceProfileLibV4, line 1055
+            input.description += "<i>Range: ${input.range}</i>" // library marker kkossev.deviceProfileLibV4, line 1056
+            if (foundMap.unit != null && foundMap.unit != '') { // library marker kkossev.deviceProfileLibV4, line 1057
+                input.description += " <i>(${foundMap.unit})</i>" // library marker kkossev.deviceProfileLibV4, line 1058
+            } // library marker kkossev.deviceProfileLibV4, line 1059
+        } // library marker kkossev.deviceProfileLibV4, line 1060
+    } // library marker kkossev.deviceProfileLibV4, line 1061
+    /* groovylint-disable-next-line SpaceAfterClosingBrace */ // library marker kkossev.deviceProfileLibV4, line 1062
+    else if (input.type == 'enum') { // library marker kkossev.deviceProfileLibV4, line 1063
+        input.options = foundMap.map // library marker kkossev.deviceProfileLibV4, line 1064
+    }/* // library marker kkossev.deviceProfileLibV4, line 1065
+    else if (input.type == "bool") { // library marker kkossev.deviceProfileLibV4, line 1066
+        input.options = ["true", "false"] // library marker kkossev.deviceProfileLibV4, line 1067
+    }*/ // library marker kkossev.deviceProfileLibV4, line 1068
+    else { // library marker kkossev.deviceProfileLibV4, line 1069
+        if (debug) { log.warn "inputIt: unsupported type ${input.type} for param '${param}'!" } // library marker kkossev.deviceProfileLibV4, line 1070
+        return [:] // library marker kkossev.deviceProfileLibV4, line 1071
+    } // library marker kkossev.deviceProfileLibV4, line 1072
+    if (foundMap.defVal != null) { // library marker kkossev.deviceProfileLibV4, line 1073
+        input.defaultValue = foundMap.defVal // library marker kkossev.deviceProfileLibV4, line 1074
+    } // library marker kkossev.deviceProfileLibV4, line 1075
+    return input // library marker kkossev.deviceProfileLibV4, line 1076
+} // library marker kkossev.deviceProfileLibV4, line 1077
+
+/** // library marker kkossev.deviceProfileLibV4, line 1079
+ * Returns the device name and profile based on the device model and manufacturer. // library marker kkossev.deviceProfileLibV4, line 1080
+ * @param model The device model (optional). If not provided, it will be retrieved from the device data value. // library marker kkossev.deviceProfileLibV4, line 1081
+ * @param manufacturer The device manufacturer (optional). If not provided, it will be retrieved from the device data value. // library marker kkossev.deviceProfileLibV4, line 1082
+ * @return A list containing the device name and profile. // library marker kkossev.deviceProfileLibV4, line 1083
+ */ // library marker kkossev.deviceProfileLibV4, line 1084
+public List<String> getDeviceNameAndProfile(String model=null, String manufacturer=null) { // library marker kkossev.deviceProfileLibV4, line 1085
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1086
+    String deviceName = UNKNOWN, deviceProfile = UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1087
+    String deviceModel        = model != null ? model : device.getDataValue('model') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1088
+    String deviceManufacturer = manufacturer != null ? manufacturer : device.getDataValue('manufacturer') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1089
+    Map profiles = getDeviceProfilesSource()  // Use custom or standard profiles // library marker kkossev.deviceProfileLibV4, line 1090
+    logDebug "getDeviceNameAndProfile: model=${deviceModel} manufacturer=${deviceManufacturer} profiles=${profiles != null}" // library marker kkossev.deviceProfileLibV4, line 1091
+
+    if (profiles != null && !profiles.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1093
+        // explicit loops (not .each{}) so 'return' here exits the whole method on first match - // library marker kkossev.deviceProfileLibV4, line 1094
+        // closure 'return' inside nested .each only exits the innermost closure, causing last-match-wins on duplicate fingerprints // library marker kkossev.deviceProfileLibV4, line 1095
+        for (profileEntry in profiles) { // library marker kkossev.deviceProfileLibV4, line 1096
+            String profileName = profileEntry.key as String // library marker kkossev.deviceProfileLibV4, line 1097
+            Map profileMap = profileEntry.value as Map // library marker kkossev.deviceProfileLibV4, line 1098
+            for (fingerprint in (profileMap.fingerprints ?: [])) { // library marker kkossev.deviceProfileLibV4, line 1099
+                //log.trace "getDeviceNameAndProfile: checking profileName=${profileName} fingerprint=${fingerprint}" // library marker kkossev.deviceProfileLibV4, line 1100
+                if (fingerprint.model == deviceModel && fingerprint.manufacturer == deviceManufacturer) { // library marker kkossev.deviceProfileLibV4, line 1101
+                    deviceProfile = profileName // library marker kkossev.deviceProfileLibV4, line 1102
+                    deviceName = fingerprint.deviceJoinName ?: profileMap.description ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1103
+                    logDebug "getDeviceNameAndProfile: <b>found exact match</b> for model ${deviceModel} manufacturer ${deviceManufacturer} : <b>profileName=${deviceProfile}</b> deviceName =${deviceName}" // library marker kkossev.deviceProfileLibV4, line 1104
+                    return [deviceName, deviceProfile] // library marker kkossev.deviceProfileLibV4, line 1105
+                } // library marker kkossev.deviceProfileLibV4, line 1106
+            } // library marker kkossev.deviceProfileLibV4, line 1107
+        } // library marker kkossev.deviceProfileLibV4, line 1108
+    } // library marker kkossev.deviceProfileLibV4, line 1109
+    logWarn "getDeviceNameAndProfile: <b>NOT FOUND!</b> deviceName =${deviceName} profileName=${deviceProfile} for model ${deviceModel} manufacturer ${deviceManufacturer}" // library marker kkossev.deviceProfileLibV4, line 1110
+    return [deviceName, deviceProfile] // library marker kkossev.deviceProfileLibV4, line 1111
+} // library marker kkossev.deviceProfileLibV4, line 1112
+
+// UNKNOWN is not a final result - it means detection hasn't succeeded yet (missing metadata at pairing time, // library marker kkossev.deviceProfileLibV4, line 1114
+// profiles not loaded yet, or a transient failure). Treat it the same as null so retries keep happening // library marker kkossev.deviceProfileLibV4, line 1115
+// on every init/reload path instead of getting stuck forever after the first failed attempt. // library marker kkossev.deviceProfileLibV4, line 1116
+// Must be public (not private): called from the driver's customInitializeVars(), a different #include'd // library marker kkossev.deviceProfileLibV4, line 1117
+// file/trait - Hubitat composes driver+libraries as separate traits, and a trait's private methods are // library marker kkossev.deviceProfileLibV4, line 1118
+// not visible outside that trait, so a private declaration here throws MissingMethodException when called // library marker kkossev.deviceProfileLibV4, line 1119
+// from the driver (confirmed on-hub: only failed from customInitializeVars(), not from same-file callers). // library marker kkossev.deviceProfileLibV4, line 1120
+public boolean shouldDetectDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1121
+    String currentProfile = state?.deviceProfile // library marker kkossev.deviceProfileLibV4, line 1122
+    return currentProfile == null || currentProfile == '' || currentProfile == UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1123
+} // library marker kkossev.deviceProfileLibV4, line 1124
+
+// called from  initializeVars( fullInit = true) // library marker kkossev.deviceProfileLibV4, line 1126
+public void setDeviceNameAndProfile(String model=null, String manufacturer=null) { // library marker kkossev.deviceProfileLibV4, line 1127
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1128
+
+    // Store previous profile for change detection // library marker kkossev.deviceProfileLibV4, line 1130
+    String previousProfile = getDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1131
+    logDebug "setDeviceNameAndProfile: calling getDeviceNameAndProfile(${model}, ${manufacturer}) previousProfile = ${previousProfile}" // library marker kkossev.deviceProfileLibV4, line 1132
+    def (String deviceName, String deviceProfile) = getDeviceNameAndProfile(model, manufacturer) // library marker kkossev.deviceProfileLibV4, line 1133
+    logDebug "setDeviceNameAndProfile: returned deviceName=${deviceName} deviceProfile=${deviceProfile} previousProfile = ${previousProfile}" // library marker kkossev.deviceProfileLibV4, line 1134
+    String dataValueModel = model != null ? model : device.getDataValue('model') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1135
+    String dataValueManufacturer  = manufacturer != null ? manufacturer : device.getDataValue('manufacturer') ?: UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1136
+    if (deviceProfile == null || deviceProfile == UNKNOWN) { // library marker kkossev.deviceProfileLibV4, line 1137
+        logInfo "setDeviceNameAndProfile: unknown model ${dataValueModel} manufacturer ${dataValueManufacturer} previousProfile = ${previousProfile} -> setting state.deviceProfile = UNKNOWN" // library marker kkossev.deviceProfileLibV4, line 1138
+        // don't change the device name when unknown // library marker kkossev.deviceProfileLibV4, line 1139
+        state.deviceProfile = UNKNOWN // library marker kkossev.deviceProfileLibV4, line 1140
+    } // library marker kkossev.deviceProfileLibV4, line 1141
+    logDebug "setDeviceNameAndProfile: deviceName=${deviceName} model=${dataValueModel} manufacturer=${dataValueManufacturer} previousProfile = ${previousProfile}" // library marker kkossev.deviceProfileLibV4, line 1142
+    if (deviceName != null && deviceName != UNKNOWN) { // library marker kkossev.deviceProfileLibV4, line 1143
+        device.setName(deviceName) // library marker kkossev.deviceProfileLibV4, line 1144
+        state.deviceProfile = deviceProfile // library marker kkossev.deviceProfileLibV4, line 1145
+        device.updateSetting('forcedProfile', [value:g_deviceProfilesV4[deviceProfile]?.description, type:'enum']) // library marker kkossev.deviceProfileLibV4, line 1146
+        // Remember that WE set forcedProfile to this value, so a later stale/unchanged forcedProfile // library marker kkossev.deviceProfileLibV4, line 1147
+        // (e.g. left over from a previous device that used to occupy this DNI) is not mistaken for a // library marker kkossev.deviceProfileLibV4, line 1148
+        // deliberate user override and allowed to clobber a fresh, correct fingerprint match - see customUpdated(). // library marker kkossev.deviceProfileLibV4, line 1149
+        // Two mechanisms, because Hubitat's 'settings' binding does NOT reflect updateSetting()/removeSetting() // library marker kkossev.deviceProfileLibV4, line 1150
+        // calls made earlier in the SAME script execution (confirmed: during loadAllDefaults(), settings.forcedProfile // library marker kkossev.deviceProfileLibV4, line 1151
+        // still reads the pre-deletion stale value all the way through, even after deleteAllSettings() ran): // library marker kkossev.deviceProfileLibV4, line 1152
+        //  - autoDetectedAt: same-execution signal (time of detection), read-and-cleared by customUpdated() - robust even when // library marker kkossev.deviceProfileLibV4, line 1153
+        //    'settings' itself is stale within this run (covers the loadAllDefaults() case). // library marker kkossev.deviceProfileLibV4, line 1154
+        //  - lastAutoSyncedProfile: cross-execution signal for the normal case (detection happened in an earlier, // library marker kkossev.deviceProfileLibV4, line 1155
+        //    separate execution, and this is a later standalone Save Preferences where 'settings' IS fresh). // library marker kkossev.deviceProfileLibV4, line 1156
+        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 1157
+        state.profilesV4['lastAutoSyncedProfile'] = deviceProfile // library marker kkossev.deviceProfileLibV4, line 1158
+        state.profilesV4['autoDetectedAt'] = now() // library marker kkossev.deviceProfileLibV4, line 1159
+        logInfo "device model ${dataValueModel} manufacturer ${dataValueManufacturer} was set to : <b>deviceProfile=${deviceProfile} : deviceName=${deviceName}</b>" // library marker kkossev.deviceProfileLibV4, line 1160
+
+        // Clear any stale WARNING attribute since we successfully set the profile // library marker kkossev.deviceProfileLibV4, line 1162
+        device.deleteCurrentState('WARNING') // library marker kkossev.deviceProfileLibV4, line 1163
+
+        // V4 Profile Management: Handle profile loading and changes // library marker kkossev.deviceProfileLibV4, line 1165
+        if (this.hasProperty('g_currentProfilesV4')) { // library marker kkossev.deviceProfileLibV4, line 1166
+            String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1167
+
+            // Detect profile change // library marker kkossev.deviceProfileLibV4, line 1169
+            if (previousProfile != deviceProfile && previousProfile != 'UNKNOWN') { // library marker kkossev.deviceProfileLibV4, line 1170
+                logInfo "Profile changed from '${previousProfile}' to '${deviceProfile}' - clearing old profile data for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1171
+                g_currentProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 1172
+            } // library marker kkossev.deviceProfileLibV4, line 1173
+
+            // Ensure current profile is loaded // library marker kkossev.deviceProfileLibV4, line 1175
+            ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 1176
+        } // library marker kkossev.deviceProfileLibV4, line 1177
+    } else { // library marker kkossev.deviceProfileLibV4, line 1178
+        logInfo "setDeviceNameAndProfile: deviceName=${deviceName} : device model ${dataValueModel} manufacturer ${dataValueManufacturer} was not found!" // library marker kkossev.deviceProfileLibV4, line 1179
+    } // library marker kkossev.deviceProfileLibV4, line 1180
+} // library marker kkossev.deviceProfileLibV4, line 1181
+
+public List<String> refreshFromConfigureReadList(List<String> refreshList) { // library marker kkossev.deviceProfileLibV4, line 1183
+    logDebug "refreshFromConfigureReadList(${refreshList})" // library marker kkossev.deviceProfileLibV4, line 1184
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1185
+    if (refreshList != null && !refreshList.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1186
+        //List<String> refreshList = DEVICE.refresh // library marker kkossev.deviceProfileLibV4, line 1187
+        for (String k : refreshList) { // library marker kkossev.deviceProfileLibV4, line 1188
+            k = k.replaceAll('\\[|\\]', '') // library marker kkossev.deviceProfileLibV4, line 1189
+            if (k != null) { // library marker kkossev.deviceProfileLibV4, line 1190
+                // check whether the string in the refreshList matches an attribute name in the DEVICE.attributes list // library marker kkossev.deviceProfileLibV4, line 1191
+                Map map = DEVICE.attributes.find { it.name == k } // library marker kkossev.deviceProfileLibV4, line 1192
+                if (map != null) { // library marker kkossev.deviceProfileLibV4, line 1193
+                    Map mfgCode = map.mfgCode != null ? ['mfgCode':map.mfgCode] : [:] // library marker kkossev.deviceProfileLibV4, line 1194
+                    cmds += zigbee.readAttribute(hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[0]), hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[1]), mfgCode, delay = 100) // library marker kkossev.deviceProfileLibV4, line 1195
+                } // library marker kkossev.deviceProfileLibV4, line 1196
+                // check whether the string in the refreshList matches a method defined somewhere in the code // library marker kkossev.deviceProfileLibV4, line 1197
+                if (this.respondsTo(k)) { // library marker kkossev.deviceProfileLibV4, line 1198
+                    cmds += this."${k}"() // library marker kkossev.deviceProfileLibV4, line 1199
+                } // library marker kkossev.deviceProfileLibV4, line 1200
+            } // library marker kkossev.deviceProfileLibV4, line 1201
+        } // library marker kkossev.deviceProfileLibV4, line 1202
+    } // library marker kkossev.deviceProfileLibV4, line 1203
+    return cmds // library marker kkossev.deviceProfileLibV4, line 1204
+} // library marker kkossev.deviceProfileLibV4, line 1205
+
+// called from customRefresh() in the device drivers // library marker kkossev.deviceProfileLibV4, line 1207
+public List<String> refreshFromDeviceProfileList() { // library marker kkossev.deviceProfileLibV4, line 1208
+    logDebug 'refreshFromDeviceProfileList()' // library marker kkossev.deviceProfileLibV4, line 1209
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1210
+    if (DEVICE?.refresh != null) { // library marker kkossev.deviceProfileLibV4, line 1211
+        List<String> refreshList = DEVICE.refresh // library marker kkossev.deviceProfileLibV4, line 1212
+        for (String k : refreshList) { // library marker kkossev.deviceProfileLibV4, line 1213
+            k = k.replaceAll('\\[|\\]', '') // library marker kkossev.deviceProfileLibV4, line 1214
+            if (k != null) { // library marker kkossev.deviceProfileLibV4, line 1215
+                // check whether the string in the refreshList matches an attribute name in the DEVICE.attributes list // library marker kkossev.deviceProfileLibV4, line 1216
+                Map map = DEVICE.attributes.find { it.name == k } // library marker kkossev.deviceProfileLibV4, line 1217
+                if (map != null) { // library marker kkossev.deviceProfileLibV4, line 1218
+                    Map mfgCode = map.mfgCode != null ? ['mfgCode':map.mfgCode] : [:] // library marker kkossev.deviceProfileLibV4, line 1219
+                    cmds += zigbee.readAttribute(hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[0]), hubitat.helper.HexUtils.hexStringToInt((map.at).split(':')[1]), mfgCode, delay = 100) // library marker kkossev.deviceProfileLibV4, line 1220
+                } // library marker kkossev.deviceProfileLibV4, line 1221
+                // check whether the string in the refreshList matches a method defined somewhere in the code // library marker kkossev.deviceProfileLibV4, line 1222
+                if (this.respondsTo(k)) { // library marker kkossev.deviceProfileLibV4, line 1223
+                    cmds += this."${k}"() // library marker kkossev.deviceProfileLibV4, line 1224
+                } // library marker kkossev.deviceProfileLibV4, line 1225
+            } // library marker kkossev.deviceProfileLibV4, line 1226
+        } // library marker kkossev.deviceProfileLibV4, line 1227
+    } // library marker kkossev.deviceProfileLibV4, line 1228
+    return cmds // library marker kkossev.deviceProfileLibV4, line 1229
+} // library marker kkossev.deviceProfileLibV4, line 1230
+
+// TODO! - remove? // library marker kkossev.deviceProfileLibV4, line 1232
+List<String> refreshDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1233
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1234
+    if (cmds == []) { cmds = ['delay 299'] } // library marker kkossev.deviceProfileLibV4, line 1235
+    logDebug "refreshDeviceProfile() : ${cmds}" // library marker kkossev.deviceProfileLibV4, line 1236
+    return cmds // library marker kkossev.deviceProfileLibV4, line 1237
+} // library marker kkossev.deviceProfileLibV4, line 1238
+
+// TODO ! - remove? // library marker kkossev.deviceProfileLibV4, line 1240
+List<String> configureDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1241
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1242
+    logDebug "configureDeviceProfile() : ${cmds}" // library marker kkossev.deviceProfileLibV4, line 1243
+    if (cmds == []) { cmds = ['delay 299'] } // library marker kkossev.deviceProfileLibV4, line 1244
+    return cmds // library marker kkossev.deviceProfileLibV4, line 1245
+} // library marker kkossev.deviceProfileLibV4, line 1246
+
+// TODO! - remove? // library marker kkossev.deviceProfileLibV4, line 1248
+List<String> initializeDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1249
+    List<String> cmds = [] // library marker kkossev.deviceProfileLibV4, line 1250
+    logDebug "initializeDeviceProfile() : ${cmds}" // library marker kkossev.deviceProfileLibV4, line 1251
+    if (cmds == []) { cmds = ['delay 299',] } // library marker kkossev.deviceProfileLibV4, line 1252
+    return cmds // library marker kkossev.deviceProfileLibV4, line 1253
+} // library marker kkossev.deviceProfileLibV4, line 1254
+
+/** // library marker kkossev.deviceProfileLibV4, line 1256
+ * Clears the customJSON attribute if custom profile is not being used // library marker kkossev.deviceProfileLibV4, line 1257
+ * Should be called when reverting to standard profiles // library marker kkossev.deviceProfileLibV4, line 1258
+ */ // library marker kkossev.deviceProfileLibV4, line 1259
+private void clearCustomJSONAttribute() { // library marker kkossev.deviceProfileLibV4, line 1260
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1261
+    // Only clear if this device doesn't have custom profiles loaded // library marker kkossev.deviceProfileLibV4, line 1262
+    if (!g_customProfilesV4?.containsKey(dni) || g_customProfilesV4[dni] == null) { // library marker kkossev.deviceProfileLibV4, line 1263
+        device.deleteCurrentState('customJSON') // library marker kkossev.deviceProfileLibV4, line 1264
+        logDebug "clearCustomJSONAttribute: cleared customJSON attribute for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1265
+    } // library marker kkossev.deviceProfileLibV4, line 1266
+} // library marker kkossev.deviceProfileLibV4, line 1267
+
+public void deviceProfileInitializeVars(boolean fullInit=false) { // library marker kkossev.deviceProfileLibV4, line 1269
+    logDebug "deviceProfileInitializeVars(${fullInit})" // library marker kkossev.deviceProfileLibV4, line 1270
+    // Eager loading during initialization // library marker kkossev.deviceProfileLibV4, line 1271
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1272
+    if (shouldDetectDeviceProfile()) { // library marker kkossev.deviceProfileLibV4, line 1273
+        setDeviceNameAndProfile() // library marker kkossev.deviceProfileLibV4, line 1274
+    } // library marker kkossev.deviceProfileLibV4, line 1275
+} // library marker kkossev.deviceProfileLibV4, line 1276
+
+public void initEventsDeviceProfile(boolean fullInit=false) { // library marker kkossev.deviceProfileLibV4, line 1278
+    String ps = DEVICE?.device?.powerSource // library marker kkossev.deviceProfileLibV4, line 1279
+    logDebug "initEventsDeviceProfile(${fullInit}) for deviceProfile=${state.deviceProfile} DEVICE?.device?.powerSource=${ps} ps.isEmpty()=${ps?.isEmpty()}" // library marker kkossev.deviceProfileLibV4, line 1280
+    if (ps != null && !ps.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1281
+        sendEvent(name: 'powerSource', value: ps, descriptionText: "Power Source set to '${ps}'", type: 'digital') // library marker kkossev.deviceProfileLibV4, line 1282
+    } // library marker kkossev.deviceProfileLibV4, line 1283
+} // library marker kkossev.deviceProfileLibV4, line 1284
+
+///////////////////////////// Tuya DPs ///////////////////////////////// // library marker kkossev.deviceProfileLibV4, line 1286
+
+// // library marker kkossev.deviceProfileLibV4, line 1288
+// called from parse() // library marker kkossev.deviceProfileLibV4, line 1289
+// returns: true  - do not process this message if the spammy DP is defined in the spammyDPsToIgnore element of the active Device Profile // library marker kkossev.deviceProfileLibV4, line 1290
+//          false - the processing can continue // library marker kkossev.deviceProfileLibV4, line 1291
+// // library marker kkossev.deviceProfileLibV4, line 1292
+public boolean isSpammyDPsToIgnore(Map descMap) { // library marker kkossev.deviceProfileLibV4, line 1293
+    //log.trace "isSpammyDPsToIgnore: ${state.deviceProfile == 'TS0225_LINPTECH_RADAR'} ${descMap.cluster == 'E002'} ${descMap.attrId == 'E00A'} ${settings?.ignoreDistance == true}" // library marker kkossev.deviceProfileLibV4, line 1294
+    if (state.deviceProfile == 'TS0225_LINPTECH_RADAR' && descMap.cluster == 'E002' && descMap.attrId == 'E00A' && settings?.ignoreDistance == true) { return true } // library marker kkossev.deviceProfileLibV4, line 1295
+    if (!(descMap?.clusterId == 'EF00' && (descMap?.command in ['01', '02']))) { return false } // library marker kkossev.deviceProfileLibV4, line 1296
+    if (descMap?.data?.size <= 2) { return false } // library marker kkossev.deviceProfileLibV4, line 1297
+    int dp =  zigbee.convertHexToInt(descMap.data[2]) // library marker kkossev.deviceProfileLibV4, line 1298
+    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1299
+    List spammyList = currentProfile?.spammyDPsToIgnore as List // library marker kkossev.deviceProfileLibV4, line 1300
+    return (spammyList != null && (dp in spammyList) && ((settings?.ignoreDistance ?: false) == true)) // library marker kkossev.deviceProfileLibV4, line 1301
+} // library marker kkossev.deviceProfileLibV4, line 1302
+
+// // library marker kkossev.deviceProfileLibV4, line 1304
+// called from processTuyaDP(), processTuyaDPfromDeviceProfile(), isChattyDeviceReport() // library marker kkossev.deviceProfileLibV4, line 1305
+// returns: true  - do not generate Debug log messages if the chatty DP is defined in the spammyDPsToNotTrace element of the active Device Profile // library marker kkossev.deviceProfileLibV4, line 1306
+//          false - debug logs can be generated // library marker kkossev.deviceProfileLibV4, line 1307
+// // library marker kkossev.deviceProfileLibV4, line 1308
+public boolean isSpammyDPsToNotTrace(Map descMap) { // library marker kkossev.deviceProfileLibV4, line 1309
+    //log.trace "isSpammyDPsToNotTrace: ${state.deviceProfile == 'TS0225_LINPTECH_RADAR'} ${descMap.cluster == 'E002'} ${descMap.attrId == 'E00A'} ${settings?.ignoreDistance == true}" // library marker kkossev.deviceProfileLibV4, line 1310
+    if (state.deviceProfile == 'TS0225_LINPTECH_RADAR' && descMap.cluster == 'E002' && descMap.attrId == 'E00A' && settings?.ignoreDistance == true) { return true } // library marker kkossev.deviceProfileLibV4, line 1311
+    if (!(descMap?.clusterId == 'EF00' && (descMap?.command in ['01', '02']))) { return false } // library marker kkossev.deviceProfileLibV4, line 1312
+    if (descMap?.data?.size <= 2) { return false } // library marker kkossev.deviceProfileLibV4, line 1313
+    int dp = zigbee.convertHexToInt(descMap.data[2]) // library marker kkossev.deviceProfileLibV4, line 1314
+    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1315
+    List spammyList = currentProfile?.spammyDPsToNotTrace as List // library marker kkossev.deviceProfileLibV4, line 1316
+    return (spammyList != null && (dp in spammyList)) // library marker kkossev.deviceProfileLibV4, line 1317
+} // library marker kkossev.deviceProfileLibV4, line 1318
+
+// all DPs are spammy - sent periodically! (this function is not used?) // library marker kkossev.deviceProfileLibV4, line 1320
+public boolean isSpammyDeviceProfile() { // library marker kkossev.deviceProfileLibV4, line 1321
+    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1322
+    if (!currentProfile) { return false } // library marker kkossev.deviceProfileLibV4, line 1323
+    Boolean isSpammy = currentProfile?.device?.isSpammy ?: false // library marker kkossev.deviceProfileLibV4, line 1324
+    return isSpammy // library marker kkossev.deviceProfileLibV4, line 1325
+} // library marker kkossev.deviceProfileLibV4, line 1326
+
+/* groovylint-disable-next-line UnusedMethodParameter */ // library marker kkossev.deviceProfileLibV4, line 1328
+private List<Object> compareAndConvertStrings(final Map foundItem, String tuyaValue, String hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1329
+    //logTrace "compareAndConvertStrings: tuyaValue='${tuyaValue}' hubitatValue='${hubitatValue}'" // library marker kkossev.deviceProfileLibV4, line 1330
+    String convertedValue = tuyaValue ?: "" // library marker kkossev.deviceProfileLibV4, line 1331
+    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1332
+    if (hubitatValue == null || tuyaValue == null) { // library marker kkossev.deviceProfileLibV4, line 1333
+        // Per requirement: any null hubitatValue forces inequality, regardless of tuyaValue // library marker kkossev.deviceProfileLibV4, line 1334
+        isEqual = false // library marker kkossev.deviceProfileLibV4, line 1335
+    } else { // library marker kkossev.deviceProfileLibV4, line 1336
+        // Safe comparison (may yield true only if hubitatValue non-null and matches tuyaValue) // library marker kkossev.deviceProfileLibV4, line 1337
+        isEqual = ((tuyaValue as String) == (hubitatValue as String)) // library marker kkossev.deviceProfileLibV4, line 1338
+    } // library marker kkossev.deviceProfileLibV4, line 1339
+    if (foundItem?.scale != null && !(foundItem.scale in [0, 1])) { // library marker kkossev.deviceProfileLibV4, line 1340
+        logTrace "compareAndConvertStrings: scale=${foundItem.scale} tuyaValue=${tuyaValue} convertedValue=${convertedValue} hubitatValue=${hubitatValue} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1341
+    } // library marker kkossev.deviceProfileLibV4, line 1342
+    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1343
+} // library marker kkossev.deviceProfileLibV4, line 1344
+
+private List<Object> compareAndConvertNumbers(final Map foundItem, int tuyaValue, int hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1346
+    Integer convertedValue // library marker kkossev.deviceProfileLibV4, line 1347
+    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1348
+    if (foundItem?.scale == null || foundItem?.scale == 0 || foundItem?.scale == 1) {    // compare as integer // library marker kkossev.deviceProfileLibV4, line 1349
+        convertedValue = tuyaValue as int // library marker kkossev.deviceProfileLibV4, line 1350
+    } // library marker kkossev.deviceProfileLibV4, line 1351
+    else { // library marker kkossev.deviceProfileLibV4, line 1352
+        convertedValue  = ((tuyaValue as double) / (foundItem.scale as double)) as int // library marker kkossev.deviceProfileLibV4, line 1353
+    } // library marker kkossev.deviceProfileLibV4, line 1354
+    isEqual = ((convertedValue as int) == (hubitatValue as int)) // library marker kkossev.deviceProfileLibV4, line 1355
+    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1356
+} // library marker kkossev.deviceProfileLibV4, line 1357
+
+private List<Object> compareAndConvertDecimals(final Map foundItem, double tuyaValue, double hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1359
+    Double convertedValue // library marker kkossev.deviceProfileLibV4, line 1360
+    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1361
+    if (foundItem?.scale == null || foundItem?.scale == 0 || foundItem?.scale == 1) { // library marker kkossev.deviceProfileLibV4, line 1362
+        convertedValue = tuyaValue as double // library marker kkossev.deviceProfileLibV4, line 1363
+    } // library marker kkossev.deviceProfileLibV4, line 1364
+    else { // library marker kkossev.deviceProfileLibV4, line 1365
+        convertedValue = (tuyaValue as double) / (foundItem.scale as double) // library marker kkossev.deviceProfileLibV4, line 1366
+    } // library marker kkossev.deviceProfileLibV4, line 1367
+    isEqual = Math.abs((convertedValue as double) - (hubitatValue as double)) < 0.001 // library marker kkossev.deviceProfileLibV4, line 1368
+    logTrace  "compareAndConvertDecimals: tuyaValue=${tuyaValue} foundItem.scale=${foundItem.scale} convertedValue=${convertedValue} to hubitatValue=${hubitatValue} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1369
+    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1370
+} // library marker kkossev.deviceProfileLibV4, line 1371
+
+/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 1373
+private List<Object> compareAndConvertEnumKeys(final Map foundItem, int tuyaValue, hubitatValue) { // library marker kkossev.deviceProfileLibV4, line 1374
+    //logTrace "compareAndConvertEnumKeys: tuyaValue=${tuyaValue} hubitatValue=${hubitatValue}" // library marker kkossev.deviceProfileLibV4, line 1375
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1376
+    def convertedValue // library marker kkossev.deviceProfileLibV4, line 1377
+    if (foundItem?.scale == null || foundItem?.scale == 0 || foundItem?.scale == 1) { // library marker kkossev.deviceProfileLibV4, line 1378
+        convertedValue = tuyaValue as int // library marker kkossev.deviceProfileLibV4, line 1379
+        isEqual = ((convertedValue as int) == (safeToInt(hubitatValue))) // library marker kkossev.deviceProfileLibV4, line 1380
+    } // library marker kkossev.deviceProfileLibV4, line 1381
+    else {  // scaled value - divide by scale // library marker kkossev.deviceProfileLibV4, line 1382
+        double hubitatSafeValue = safeToDouble(hubitatValue, -1.0) // library marker kkossev.deviceProfileLibV4, line 1383
+        convertedValue = (tuyaValue as double) / (foundItem.scale as double) // library marker kkossev.deviceProfileLibV4, line 1384
+        if (hubitatSafeValue == -1.0) { // library marker kkossev.deviceProfileLibV4, line 1385
+            isEqual = false // library marker kkossev.deviceProfileLibV4, line 1386
+        } // library marker kkossev.deviceProfileLibV4, line 1387
+        else { // compare as double (float) // library marker kkossev.deviceProfileLibV4, line 1388
+            isEqual = Math.abs((convertedValue as double) - (hubitatSafeValue as double)) < 0.001 // library marker kkossev.deviceProfileLibV4, line 1389
+        } // library marker kkossev.deviceProfileLibV4, line 1390
+    } // library marker kkossev.deviceProfileLibV4, line 1391
+    //logTrace  "compareAndConvertEnumKeys:  tuyaValue=${tuyaValue} foundItem.scale=${foundItem.scale} convertedValue=${convertedValue} to hubitatValue=${hubitatValue} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1392
+    return [isEqual, convertedValue] // library marker kkossev.deviceProfileLibV4, line 1393
+} // library marker kkossev.deviceProfileLibV4, line 1394
+
+/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef */ // library marker kkossev.deviceProfileLibV4, line 1396
+private List<Object> compareAndConvertTuyaToHubitatPreferenceValue(final Map foundItem, fncmd, preference) { // library marker kkossev.deviceProfileLibV4, line 1397
+    if (foundItem == null || fncmd == null || preference == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1398
+    if (foundItem?.type == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1399
+    boolean isEqual // library marker kkossev.deviceProfileLibV4, line 1400
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1401
+    def tuyaValueScaled     // could be integer or float // library marker kkossev.deviceProfileLibV4, line 1402
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1403
+    def preferenceValue = settings[foundItem.name] // library marker kkossev.deviceProfileLibV4, line 1404
+    switch (foundItem.type) { // library marker kkossev.deviceProfileLibV4, line 1405
+        case 'bool' :       // [0:"OFF", 1:"ON"] // library marker kkossev.deviceProfileLibV4, line 1406
+            (isEqual, tuyaValueScaled) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(preference)) // library marker kkossev.deviceProfileLibV4, line 1407
+            logTrace "compareAndConvertTuyaToHubitatPreferenceValue: bool: preference = ${preference} <b>type=${foundItem.type}</b>  foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> preferenceValue=${preferenceValue} tuyaValueScaled=${tuyaValueScaled} fncmd=${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1408
+            break // library marker kkossev.deviceProfileLibV4, line 1409
+        case 'enum' :       // [0:"inactive", 1:"active"]   map:['75': '0.75 meters', '150': '1.50 meters', '225': '2.25 meters'] // library marker kkossev.deviceProfileLibV4, line 1410
+            Integer scale = (foundItem.scale ?: 0 ) as int // library marker kkossev.deviceProfileLibV4, line 1411
+            if (scale != null && scale != 0 && scale != 1) { // library marker kkossev.deviceProfileLibV4, line 1412
+                preferenceValue = preferenceValue.toString().replace('[', '').replace(']', '') // library marker kkossev.deviceProfileLibV4, line 1413
+                /* groovylint-disable-next-line ParameterReassignment */ // library marker kkossev.deviceProfileLibV4, line 1414
+                preference = preference.toString().replace('[', '').replace(']', '') // library marker kkossev.deviceProfileLibV4, line 1415
+                logTrace "compareAndConvertTuyaToHubitatPreferenceValue: enum: scale=${scale} fncmd=${fncmd} preference=${preference} preferenceValue=${preferenceValue} safeToDouble(fncmd)=${safeToDouble(fncmd)} safeToDouble(preference)=${safeToDouble(preference)}" // library marker kkossev.deviceProfileLibV4, line 1416
+                (isEqual, tuyaValueScaled) = compareAndConvertDecimals(foundItem, safeToDouble(fncmd), safeToDouble(preference)) // library marker kkossev.deviceProfileLibV4, line 1417
+            } // library marker kkossev.deviceProfileLibV4, line 1418
+            else { // library marker kkossev.deviceProfileLibV4, line 1419
+                (isEqual, tuyaValueScaled) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(preference)) // library marker kkossev.deviceProfileLibV4, line 1420
+            } // library marker kkossev.deviceProfileLibV4, line 1421
+            logTrace "compareAndConvertTuyaToHubitatPreferenceValue: enum: preference = ${preference} <b>type=${foundItem.type}</b>  foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> preferenceValue=${preferenceValue} tuyaValueScaled=${tuyaValueScaled} fncmd=${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1422
+            break // library marker kkossev.deviceProfileLibV4, line 1423
+        case 'value' :      // depends on foundItem.scale // library marker kkossev.deviceProfileLibV4, line 1424
+        case 'number' : // library marker kkossev.deviceProfileLibV4, line 1425
+            (isEqual, tuyaValueScaled) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(preference)) // library marker kkossev.deviceProfileLibV4, line 1426
+            logTrace "tuyaValue=${fncmd} tuyaValueScaled=${tuyaValueScaled} preferenceValue = ${preference} isEqual=${isEqual}" // library marker kkossev.deviceProfileLibV4, line 1427
+            break // library marker kkossev.deviceProfileLibV4, line 1428
+       case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 1429
+            (isEqual, tuyaValueScaled) = compareAndConvertDecimals(foundItem, safeToDouble(fncmd), safeToDouble(preference)) // library marker kkossev.deviceProfileLibV4, line 1430
+            logTrace "comparing as float tuyaValue=${fncmd} foundItem.scale=${foundItem.scale} tuyaValueScaled=${tuyaValueScaled} to preferenceValue = ${preference}" // library marker kkossev.deviceProfileLibV4, line 1431
+            break // library marker kkossev.deviceProfileLibV4, line 1432
+        default : // library marker kkossev.deviceProfileLibV4, line 1433
+            logDebug 'compareAndConvertTuyaToHubitatPreferenceValue: unsupported type %{foundItem.type}' // library marker kkossev.deviceProfileLibV4, line 1434
+            return [true, 'none']   // fallback - assume equal // library marker kkossev.deviceProfileLibV4, line 1435
+    } // library marker kkossev.deviceProfileLibV4, line 1436
+    if (isEqual == false) { // library marker kkossev.deviceProfileLibV4, line 1437
+        logDebug "compareAndConvertTuyaToHubitatPreferenceValue: preference = ${preference} <b>type=${foundItem.type}</b>  foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> tuyaValueScaled=${tuyaValueScaled} (scale=${foundItem.scale}) fncmd=${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1438
+    } // library marker kkossev.deviceProfileLibV4, line 1439
+    // // library marker kkossev.deviceProfileLibV4, line 1440
+    return [isEqual, tuyaValueScaled] // library marker kkossev.deviceProfileLibV4, line 1441
+} // library marker kkossev.deviceProfileLibV4, line 1442
+
+// // library marker kkossev.deviceProfileLibV4, line 1444
+// called from process TuyaDP from DeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1445
+// compares the value of the DP foundItem against a Preference with the same name // library marker kkossev.deviceProfileLibV4, line 1446
+// returns: (two results!) // library marker kkossev.deviceProfileLibV4, line 1447
+//    isEqual : true  - if the Tuya DP value equals to the DP calculated value (no need to update the preference) // library marker kkossev.deviceProfileLibV4, line 1448
+//            : true  - if a preference with the same name does not exist (no preference value to update) // library marker kkossev.deviceProfileLibV4, line 1449
+//    isEqual : false - the reported DP value is different than the corresponding preference (the preference needs to be updated!) // library marker kkossev.deviceProfileLibV4, line 1450
+// // library marker kkossev.deviceProfileLibV4, line 1451
+//    hubitatEventValue - the converted DP value, scaled (divided by the scale factor) to match the corresponding preference type value // library marker kkossev.deviceProfileLibV4, line 1452
+// // library marker kkossev.deviceProfileLibV4, line 1453
+//  TODO: refactor! // library marker kkossev.deviceProfileLibV4, line 1454
+// // library marker kkossev.deviceProfileLibV4, line 1455
+/* groovylint-disable-next-line MethodParameterTypeRequired, NoDef, UnusedMethodParameter */ // library marker kkossev.deviceProfileLibV4, line 1456
+private List<Object> compareAndConvertTuyaToHubitatEventValue(Map foundItem, int fncmd_orig, boolean doNotTrace=false) { // library marker kkossev.deviceProfileLibV4, line 1457
+    if (foundItem == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1458
+    if (foundItem.type == null) { return [true, 'none'] } // library marker kkossev.deviceProfileLibV4, line 1459
+    int fncmd = fncmd_orig ?: 0 // library marker kkossev.deviceProfileLibV4, line 1460
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1461
+    def hubitatEventValue   // could be integer or float or string // library marker kkossev.deviceProfileLibV4, line 1462
+    boolean isEqual = false // library marker kkossev.deviceProfileLibV4, line 1463
+    switch (foundItem.type) { // library marker kkossev.deviceProfileLibV4, line 1464
+        case 'bool' :       // [0:"OFF", 1:"ON"] // library marker kkossev.deviceProfileLibV4, line 1465
+            (isEqual, hubitatEventValue) = compareAndConvertStrings(foundItem, foundItem.map[fncmd as String] ?: 'unknown', device.currentValue(foundItem.name) ?: 'unknown') // library marker kkossev.deviceProfileLibV4, line 1466
+            break // library marker kkossev.deviceProfileLibV4, line 1467
+        case 'enum' :       // [0:"inactive", 1:"active"]  foundItem.map=[75:0.75 meters, 150:1.50 meters, 225:2.25 meters, 300:3.00 meters, 375:3.75 meters, 450:4.50 meters] // library marker kkossev.deviceProfileLibV4, line 1468
+            //logTrace "compareAndConvertTuyaToHubitatEventValue: enum: foundItem.scale=${foundItem.scale}, fncmd=${fncmd}, device.currentValue(${foundItem.name})=${(device.currentValue(foundItem.name))} map=${foundItem.map}" // library marker kkossev.deviceProfileLibV4, line 1469
+            Object latestEvent = device.currentState(foundItem.name) // library marker kkossev.deviceProfileLibV4, line 1470
+            String dataType = latestEvent?.dataType // library marker kkossev.deviceProfileLibV4, line 1471
+            //logTrace "latestEvent is ${latestEvent} dataType is ${dataType}" // library marker kkossev.deviceProfileLibV4, line 1472
+            // if the attribute is of a type enum, the value is a string. Compare the string values! // library marker kkossev.deviceProfileLibV4, line 1473
+            if (dataType == null || dataType == 'ENUM') { // library marker kkossev.deviceProfileLibV4, line 1474
+                //logTrace "compareAndConvertTuyaToHubitatEventValue: comparing as string fncmd=${fncmd} foundItem.name=${foundItem.name} foundItem.map=${foundItem.map}" // library marker kkossev.deviceProfileLibV4, line 1475
+                String foundItemMapValue = foundItem.map[fncmd as String] ?: 'unknown'      // map indexes are of a type String in g_deviceProfilesV4 !!! // library marker kkossev.deviceProfileLibV4, line 1476
+                //String foundItemMapValue = 'unknown' // library marker kkossev.deviceProfileLibV4, line 1477
+                //logTrace "foundItem.map[fncmd as String] = ${foundItemMapValue}" // library marker kkossev.deviceProfileLibV4, line 1478
+                //logTrace "device.currentValue(${foundItem.name}) = ${device.currentValue(foundItem.name) ?: 'unknown'}" // library marker kkossev.deviceProfileLibV4, line 1479
+                (isEqual, hubitatEventValue) = compareAndConvertStrings(foundItem, foundItemMapValue, device.currentValue(foundItem.name) ?: 'unknown') // library marker kkossev.deviceProfileLibV4, line 1480
+                //logTrace "compareAndConvertTuyaToHubitatEventValue: after compareAndConvertStrings: isEqual=${isEqual} hubitatEventValue=${hubitatEventValue}" // library marker kkossev.deviceProfileLibV4, line 1481
+            } // library marker kkossev.deviceProfileLibV4, line 1482
+            else { // library marker kkossev.deviceProfileLibV4, line 1483
+                (isEqual, hubitatEventValue) = compareAndConvertEnumKeys(foundItem, fncmd, device.currentValue(foundItem.name)) // library marker kkossev.deviceProfileLibV4, line 1484
+            } // library marker kkossev.deviceProfileLibV4, line 1485
+            //logTrace "compareAndConvertTuyaToHubitatEventValue: after compareAndConvertStrings: isEqual=${isEqual} hubitatEventValue=${hubitatEventValue}" // library marker kkossev.deviceProfileLibV4, line 1486
+            break // library marker kkossev.deviceProfileLibV4, line 1487
+        case 'value' :      // depends on foundItem.scale // library marker kkossev.deviceProfileLibV4, line 1488
+        case 'number' : // library marker kkossev.deviceProfileLibV4, line 1489
+            //logTrace "compareAndConvertTuyaToHubitatEventValue: foundItem.scale=${foundItem.scale} fncmd=${fncmd} device.currentValue(${foundItem.name})=${(device.currentValue(foundItem.name))}" // library marker kkossev.deviceProfileLibV4, line 1490
+            (isEqual, hubitatEventValue) = compareAndConvertNumbers(foundItem, safeToInt(fncmd), safeToInt(device.currentValue(foundItem.name))) // library marker kkossev.deviceProfileLibV4, line 1491
+            break // library marker kkossev.deviceProfileLibV4, line 1492
+        case 'decimal' : // library marker kkossev.deviceProfileLibV4, line 1493
+            (isEqual, hubitatEventValue) = compareAndConvertDecimals(foundItem, safeToDouble(fncmd), safeToDouble(device.currentValue(foundItem.name))) // library marker kkossev.deviceProfileLibV4, line 1494
+            break // library marker kkossev.deviceProfileLibV4, line 1495
+        default : // library marker kkossev.deviceProfileLibV4, line 1496
+            logDebug 'compareAndConvertTuyaToHubitatEventValue: unsupported dpType %{foundItem.type}' // library marker kkossev.deviceProfileLibV4, line 1497
+            return [true, 'none']   // fallback - assume equal // library marker kkossev.deviceProfileLibV4, line 1498
+    } // library marker kkossev.deviceProfileLibV4, line 1499
+    //if (!doNotTrace)  log.trace "foundItem=${foundItem.name} <b>isEqual=${isEqual}</b> attrValue=${attrValue} fncmd=${fncmd}  foundItem.scale=${foundItem.scale } valueScaled=${valueScaled} " // library marker kkossev.deviceProfileLibV4, line 1500
+    return [isEqual, hubitatEventValue] // library marker kkossev.deviceProfileLibV4, line 1501
+} // library marker kkossev.deviceProfileLibV4, line 1502
+
+public Integer preProc(final Map foundItem, int fncmd_orig) { // library marker kkossev.deviceProfileLibV4, line 1504
+    Integer fncmd = fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1505
+    if (foundItem == null) { return fncmd } // library marker kkossev.deviceProfileLibV4, line 1506
+    if (foundItem.preProc == null) { return fncmd } // library marker kkossev.deviceProfileLibV4, line 1507
+    String preProcFunction = foundItem.preProc // library marker kkossev.deviceProfileLibV4, line 1508
+    //logDebug "preProc: foundItem.preProc = ${preProcFunction}" // library marker kkossev.deviceProfileLibV4, line 1509
+    // check if preProc method exists // library marker kkossev.deviceProfileLibV4, line 1510
+    if (!this.respondsTo(preProcFunction)) { // library marker kkossev.deviceProfileLibV4, line 1511
+        logDebug "preProc: function <b>${preProcFunction}</b> not found" // library marker kkossev.deviceProfileLibV4, line 1512
+        return fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1513
+    } // library marker kkossev.deviceProfileLibV4, line 1514
+    // execute the preProc function // library marker kkossev.deviceProfileLibV4, line 1515
+    try { // library marker kkossev.deviceProfileLibV4, line 1516
+        fncmd = "$preProcFunction"(fncmd_orig) // library marker kkossev.deviceProfileLibV4, line 1517
+    } // library marker kkossev.deviceProfileLibV4, line 1518
+    catch (e) { // library marker kkossev.deviceProfileLibV4, line 1519
+        logWarn "preProc: Exception '${e}' caught while processing <b>$preProcFunction</b>(<b>$fncmd_orig</b>) (val=${fncmd_orig})" // library marker kkossev.deviceProfileLibV4, line 1520
+        return fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1521
+    } // library marker kkossev.deviceProfileLibV4, line 1522
+    //logDebug "setFunction result is ${fncmd}" // library marker kkossev.deviceProfileLibV4, line 1523
+    return fncmd // library marker kkossev.deviceProfileLibV4, line 1524
+} // library marker kkossev.deviceProfileLibV4, line 1525
+
+// TODO: refactor! // library marker kkossev.deviceProfileLibV4, line 1527
+// called from custom drivers (customParseE002Cluster customParseFC11Cluster customParseOccupancyCluster ...) // library marker kkossev.deviceProfileLibV4, line 1528
+// returns true if the DP was processed successfully, false otherwise. // library marker kkossev.deviceProfileLibV4, line 1529
+public boolean processClusterAttributeFromDeviceProfile(final Map descMap) { // library marker kkossev.deviceProfileLibV4, line 1530
+    logTrace "processClusterAttributeFromDeviceProfile: descMap = ${descMap}" // library marker kkossev.deviceProfileLibV4, line 1531
+    if (state.deviceProfile == null)  { logTrace '<b>state.deviceProfile is missing!<b>'; return false } // library marker kkossev.deviceProfileLibV4, line 1532
+    if (descMap == null || descMap == [:] || descMap.cluster == null || descMap.attrId == null || descMap.value == null) { logTrace '<b>descMap is missing cluster, attribute or value!<b>'; return false } // library marker kkossev.deviceProfileLibV4, line 1533
+
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1535
+    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1536
+    List<Map> attribMap = currentProfile?.attributes // library marker kkossev.deviceProfileLibV4, line 1537
+    if (attribMap == null || attribMap?.isEmpty()) { return false }    // no any attributes are defined in the Device Profile // library marker kkossev.deviceProfileLibV4, line 1538
+
+    String clusterAttribute = "0x${descMap.cluster}:0x${descMap.attrId}" // library marker kkossev.deviceProfileLibV4, line 1540
+    int value // library marker kkossev.deviceProfileLibV4, line 1541
+    try { // library marker kkossev.deviceProfileLibV4, line 1542
+        value = hexStrToUnsignedInt(descMap.value) // library marker kkossev.deviceProfileLibV4, line 1543
+    } // library marker kkossev.deviceProfileLibV4, line 1544
+    catch (e) { // library marker kkossev.deviceProfileLibV4, line 1545
+        logWarn "processClusterAttributeFromDeviceProfile: exception ${e} caught while converting hex value ${descMap.value} to integer" // library marker kkossev.deviceProfileLibV4, line 1546
+        return false // library marker kkossev.deviceProfileLibV4, line 1547
+    } // library marker kkossev.deviceProfileLibV4, line 1548
+    Map foundItem = attribMap.find { it['at'] == clusterAttribute } // library marker kkossev.deviceProfileLibV4, line 1549
+    if (foundItem == null || foundItem == [:]) { // library marker kkossev.deviceProfileLibV4, line 1550
+        // clusterAttribute was not found in the attributes list for this particular deviceProfile // library marker kkossev.deviceProfileLibV4, line 1551
+        // updateStateUnknownclusterAttribute(descMap) // library marker kkossev.deviceProfileLibV4, line 1552
+        // continue processing the descMap report in the old code ... // library marker kkossev.deviceProfileLibV4, line 1553
+        logTrace "processClusterAttributeFromDeviceProfile: clusterAttribute ${clusterAttribute} was not found in the attributes list for this deviceProfile ${DEVICE?.description}" // library marker kkossev.deviceProfileLibV4, line 1554
+        return false // library marker kkossev.deviceProfileLibV4, line 1555
+    } // library marker kkossev.deviceProfileLibV4, line 1556
+    value = convertSignedInts(value, foundItem) // library marker kkossev.deviceProfileLibV4, line 1557
+    return processFoundItem(descMap, foundItem, value, isSpammyDPsToNotTrace(descMap)) // library marker kkossev.deviceProfileLibV4, line 1558
+} // library marker kkossev.deviceProfileLibV4, line 1559
+
+/** // library marker kkossev.deviceProfileLibV4, line 1561
+ * Called from standardProcessTuyaDP method in commonLib // library marker kkossev.deviceProfileLibV4, line 1562
+ * // library marker kkossev.deviceProfileLibV4, line 1563
+ * Processes a Tuya DP (Data Point) received from the device, based on the device profile and its defined Tuya DPs. // library marker kkossev.deviceProfileLibV4, line 1564
+ * If a preference exists for the DP, it updates the preference value and sends an event if the DP is declared as an attribute. // library marker kkossev.deviceProfileLibV4, line 1565
+ * If no preference exists for the DP, it logs the DP value as an info message. // library marker kkossev.deviceProfileLibV4, line 1566
+ * If the DP is spammy (not needed for anything), it does not perform any further processing. // library marker kkossev.deviceProfileLibV4, line 1567
+ * // library marker kkossev.deviceProfileLibV4, line 1568
+ * @return true if the DP was processed successfully, false otherwise. // library marker kkossev.deviceProfileLibV4, line 1569
+ */ // library marker kkossev.deviceProfileLibV4, line 1570
+/* groovylint-disable-next-line UnusedMethodParameter */ // library marker kkossev.deviceProfileLibV4, line 1571
+public boolean processTuyaDPfromDeviceProfile(final Map descMap, final int dp, final int dp_id, final int fncmd_orig, final int dp_len) { // library marker kkossev.deviceProfileLibV4, line 1572
+    logTrace "processTuyaDPfromDeviceProfile: descMap = ${descMap}, dp = ${dp}, dp_id = ${dp_id}, fncmd_orig = ${fncmd_orig}, dp_len = ${dp_len}" // library marker kkossev.deviceProfileLibV4, line 1573
+    int fncmd = fncmd_orig // library marker kkossev.deviceProfileLibV4, line 1574
+    if (state.deviceProfile == null)  { return false } // library marker kkossev.deviceProfileLibV4, line 1575
+    if (isSpammyDPsToIgnore(descMap)) { return true  }       // do not perform any further processing, if this is a spammy report that is not needed for anyhting (such as the LED status) // library marker kkossev.deviceProfileLibV4, line 1576
+    if (isInCooldown()) { logDebug "processTuyaDPfromDeviceProfile: in cooldown period, skipping DP processing"; return true }               // do not perform any further processing, if we are in the cooldown period // library marker kkossev.deviceProfileLibV4, line 1577
+
+    if (this.respondsTo('ensureProfilesLoaded')) { ensureProfilesLoaded() } // library marker kkossev.deviceProfileLibV4, line 1579
+    Map currentProfile = getCurrentDeviceProfile() // library marker kkossev.deviceProfileLibV4, line 1580
+    List<Map> tuyaDPsMap = currentProfile?.tuyaDPs // library marker kkossev.deviceProfileLibV4, line 1581
+    if (tuyaDPsMap == null || tuyaDPsMap == [:]) { return false }    // no any Tuya DPs defined in the Device Profile // library marker kkossev.deviceProfileLibV4, line 1582
+
+    Map foundItem = tuyaDPsMap.find { it['dp'] == (dp as int) } // library marker kkossev.deviceProfileLibV4, line 1584
+    if (foundItem == null || foundItem == [:]) { // library marker kkossev.deviceProfileLibV4, line 1585
+        // DP was not found into the tuyaDPs list for this particular deviceProfile // library marker kkossev.deviceProfileLibV4, line 1586
+//      updateStateUnknownDPs(descMap, dp, dp_id, fncmd, dp_len)    // TODO !!!!!!!!!!!!!!!!!!!!!!!!!!!! // library marker kkossev.deviceProfileLibV4, line 1587
+        // continue processing the DP report in the old code ... // library marker kkossev.deviceProfileLibV4, line 1588
+        return false // library marker kkossev.deviceProfileLibV4, line 1589
+    } // library marker kkossev.deviceProfileLibV4, line 1590
+    return processFoundItem(descMap, foundItem, fncmd, isSpammyDPsToNotTrace(descMap)) // library marker kkossev.deviceProfileLibV4, line 1591
+} // library marker kkossev.deviceProfileLibV4, line 1592
+
+/* // library marker kkossev.deviceProfileLibV4, line 1594
+ * deviceProfile DP processor : updates the preference value and calls a custom handler or sends an event if the DP is declared as an attribute in the device profile // library marker kkossev.deviceProfileLibV4, line 1595
+ */ // library marker kkossev.deviceProfileLibV4, line 1596
+private boolean processFoundItem(final Map descMap, final Map foundItem, int value, boolean doNotTrace = false) { // library marker kkossev.deviceProfileLibV4, line 1597
+    if (foundItem == null) { return false } // library marker kkossev.deviceProfileLibV4, line 1598
+    // added 10/31/2023 - preProc the attribute value if needed // library marker kkossev.deviceProfileLibV4, line 1599
+    if (foundItem.preProc != null) { // library marker kkossev.deviceProfileLibV4, line 1600
+        /* groovylint-disable-next-line ParameterReassignment */ // library marker kkossev.deviceProfileLibV4, line 1601
+        Integer preProcValue = preProc(foundItem, value) // library marker kkossev.deviceProfileLibV4, line 1602
+        if (preProcValue == null) { logDebug "processFoundItem: preProc returned null for ${foundItem.name} value ${value} -> further processing is skipped!" ; return true } // library marker kkossev.deviceProfileLibV4, line 1603
+        if (preProcValue != value) { // library marker kkossev.deviceProfileLibV4, line 1604
+            logDebug "processFoundItem: <b>preProc</b> changed ${foundItem.name} value to ${preProcValue}" // library marker kkossev.deviceProfileLibV4, line 1605
+            /* groovylint-disable-next-line ParameterReassignment */ // library marker kkossev.deviceProfileLibV4, line 1606
+            value = preProcValue as int // library marker kkossev.deviceProfileLibV4, line 1607
+        } // library marker kkossev.deviceProfileLibV4, line 1608
+    } // library marker kkossev.deviceProfileLibV4, line 1609
+    //else { logTrace "processFoundItem: no preProc for ${foundItem.name}" } // library marker kkossev.deviceProfileLibV4, line 1610
+
+    String name = foundItem.name                                   // preference name as in the attributes map // library marker kkossev.deviceProfileLibV4, line 1612
+    String existingPrefValue = settings[foundItem.name] ?: 'none'  // existing preference value // library marker kkossev.deviceProfileLibV4, line 1613
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1614
+    def preferenceValue = null   // preference value // library marker kkossev.deviceProfileLibV4, line 1615
+    //log.trace "settings=${settings}" // library marker kkossev.deviceProfileLibV4, line 1616
+    boolean preferenceExists = (DEVICE?.preferences != null &&  !DEVICE?.preferences?.isEmpty()) ? DEVICE?.preferences?.containsKey(foundItem.name) : false         // check if there is an existing preference for this clusterAttribute // library marker kkossev.deviceProfileLibV4, line 1617
+    //log.trace "preferenceExists=${preferenceExists}" // library marker kkossev.deviceProfileLibV4, line 1618
+    boolean isAttribute = device.hasAttribute(foundItem.name)    // check if there is such a attribute for this clusterAttribute // library marker kkossev.deviceProfileLibV4, line 1619
+    boolean isEqual = false // library marker kkossev.deviceProfileLibV4, line 1620
+    boolean wasChanged = false // library marker kkossev.deviceProfileLibV4, line 1621
+    if (!doNotTrace) { logTrace "processFoundItem: name=${foundItem.name}, isAttribute=${isAttribute}, preferenceExists=${preferenceExists}, existingPrefValue=${existingPrefValue} (type ${foundItem.type}, rw=${foundItem.rw}) value is ${value} (description: ${foundItem.description})" } // library marker kkossev.deviceProfileLibV4, line 1622
+    // check if the clusterAttribute has the same value as the last one, or the value has changed // library marker kkossev.deviceProfileLibV4, line 1623
+    // the previous value may be stored in an attribute, as a preference, as both attribute and preference or not stored anywhere ... // library marker kkossev.deviceProfileLibV4, line 1624
+    String unitText     = foundItem.unit != null ? "$foundItem.unit" : '' // library marker kkossev.deviceProfileLibV4, line 1625
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1626
+    def valueScaled    // can be number or decimal or string // library marker kkossev.deviceProfileLibV4, line 1627
+    String descText = descText  = "${name} is ${value} ${unitText}"    // the default description text for log events // library marker kkossev.deviceProfileLibV4, line 1628
+
+    // TODO - check if clusterAttribute is in the list of the received state.attributes - then we have something to compare ! // library marker kkossev.deviceProfileLibV4, line 1630
+    if (!isAttribute && !preferenceExists) {                    // if the previous value of this clusterAttribute is not stored anywhere - just seend an Info log if Debug is enabled // library marker kkossev.deviceProfileLibV4, line 1631
+        if (!doNotTrace) {                                      // only if the clusterAttribute is not in the spammy list // library marker kkossev.deviceProfileLibV4, line 1632
+            logTrace "processFoundItem: no preference or attribute for ${name} - just log the value, if not equal to the last one..." // library marker kkossev.deviceProfileLibV4, line 1633
+            // TODO - scaledValue ????? TODO! // library marker kkossev.deviceProfileLibV4, line 1634
+            descText  = "${name} is ${value} ${unitText}" // library marker kkossev.deviceProfileLibV4, line 1635
+            if (settings.logEnable) { logInfo "${descText} (Debug logging is enabled)" }  // only when Debug is enabled! // library marker kkossev.deviceProfileLibV4, line 1636
+        } // library marker kkossev.deviceProfileLibV4, line 1637
+        return true         // no more processing is needed, as this clusterAttribute is NOT a preference and NOT an attribute // library marker kkossev.deviceProfileLibV4, line 1638
+    } // library marker kkossev.deviceProfileLibV4, line 1639
+
+    // first, check if there is a preference defined in the deviceProfileV3 to be updated // library marker kkossev.deviceProfileLibV4, line 1641
+    if (preferenceExists && !doNotTrace) {  // do not even try to automatically update the preference if it is in the spammy list! - added 04/23/2024 // library marker kkossev.deviceProfileLibV4, line 1642
+        // preference exists and its's value is extracted // library marker kkossev.deviceProfileLibV4, line 1643
+        (isEqual, preferenceValue)  = compareAndConvertTuyaToHubitatPreferenceValue(foundItem, value, existingPrefValue) // library marker kkossev.deviceProfileLibV4, line 1644
+        logTrace "processFoundItem: preference '${name}' exists with existingPrefValue ${existingPrefValue} (type ${foundItem.type}) -> <b>isEqual=${isEqual} preferenceValue=${preferenceValue}</b>" // library marker kkossev.deviceProfileLibV4, line 1645
+        if (isEqual == true) {              // the preference is not changed - do nothing // library marker kkossev.deviceProfileLibV4, line 1646
+            //log.trace "doNotTrace=${doNotTrace} isSpammyDeviceProfile=${isSpammyDeviceProfile()}" // library marker kkossev.deviceProfileLibV4, line 1647
+            if (!(doNotTrace || isSpammyDeviceProfile())) {                                 // the clusterAttribute value is the same as the preference value - no need to update the preference // library marker kkossev.deviceProfileLibV4, line 1648
+                logDebug "processFoundItem: no change: preference '${name}' existingPrefValue ${existingPrefValue} equals scaled value ${preferenceValue} (clusterAttribute raw value ${value})" // library marker kkossev.deviceProfileLibV4, line 1649
+            } // library marker kkossev.deviceProfileLibV4, line 1650
+        } // library marker kkossev.deviceProfileLibV4, line 1651
+        else {      // the preferences has changed - update it! // library marker kkossev.deviceProfileLibV4, line 1652
+            String scaledPreferenceValue = preferenceValue // library marker kkossev.deviceProfileLibV4, line 1653
+            if (foundItem.type == 'enum' && foundItem.scale != null && foundItem.scale != 0 && foundItem.scale != 1) { // library marker kkossev.deviceProfileLibV4, line 1654
+                scaledPreferenceValue = ((preferenceValue * safeToInt(foundItem.scale)) as int).toString() // library marker kkossev.deviceProfileLibV4, line 1655
+            } // library marker kkossev.deviceProfileLibV4, line 1656
+            logDebug "processFoundItem: preference '${name}' value ${existingPrefValue} <b>differs</b> from the new scaled value ${preferenceValue} (clusterAttribute raw value ${value})" // library marker kkossev.deviceProfileLibV4, line 1657
+            if (settings.logEnable) { logInfo "updating the preference '${name}' from ${existingPrefValue} to ${preferenceValue} (scaledPreferenceValue=${scaledPreferenceValue}, type=${foundItem.type})" } // library marker kkossev.deviceProfileLibV4, line 1658
+            try { // library marker kkossev.deviceProfileLibV4, line 1659
+                device.updateSetting("${name}", [value:scaledPreferenceValue, type:foundItem.type]) // library marker kkossev.deviceProfileLibV4, line 1660
+                wasChanged = true // library marker kkossev.deviceProfileLibV4, line 1661
+            } // library marker kkossev.deviceProfileLibV4, line 1662
+            catch (e) { // library marker kkossev.deviceProfileLibV4, line 1663
+                logWarn "exception ${e} caught while updating preference ${name} to ${preferenceValue}, type ${foundItem.type}" // library marker kkossev.deviceProfileLibV4, line 1664
+            } // library marker kkossev.deviceProfileLibV4, line 1665
+        } // library marker kkossev.deviceProfileLibV4, line 1666
+    } // library marker kkossev.deviceProfileLibV4, line 1667
+    else {    // no preference exists for this clusterAttribute // library marker kkossev.deviceProfileLibV4, line 1668
+        // if not in the spammy list - log it! // library marker kkossev.deviceProfileLibV4, line 1669
+        unitText = foundItem.unit != null ? "$foundItem.unit" : ''      // TODO - check if unitText must be declared here or outside the if block // library marker kkossev.deviceProfileLibV4, line 1670
+        //logInfo "${name} is ${value} ${unitText}" // library marker kkossev.deviceProfileLibV4, line 1671
+    } // library marker kkossev.deviceProfileLibV4, line 1672
+
+    // second, send an event if this is declared as an attribute! // library marker kkossev.deviceProfileLibV4, line 1674
+    if (isAttribute) {                                         // this clusterAttribute has an attribute that must be sent in an Event // library marker kkossev.deviceProfileLibV4, line 1675
+        (isEqual, valueScaled) = compareAndConvertTuyaToHubitatEventValue(foundItem, value, doNotTrace) // library marker kkossev.deviceProfileLibV4, line 1676
+        if (isEqual == false) { logTrace "attribute '${name}' exists (type ${foundItem.type}), value ${value} -> <b>isEqual=${isEqual} valueScaled=${valueScaled}</b> wasChanged=${wasChanged}" } // library marker kkossev.deviceProfileLibV4, line 1677
+        descText  = "${name} is ${valueScaled} ${unitText}" // library marker kkossev.deviceProfileLibV4, line 1678
+        if (settings?.logEnable == true) { descText += " (raw:${value})" } // library marker kkossev.deviceProfileLibV4, line 1679
+        if (state.states != null && state.states['isRefresh'] == true) { descText += ' [refresh]' } // library marker kkossev.deviceProfileLibV4, line 1680
+        if (isEqual && !wasChanged) {                        // this DP report has the same value as the last one - just send a debug log and move along! // library marker kkossev.deviceProfileLibV4, line 1681
+            if (!doNotTrace) { // library marker kkossev.deviceProfileLibV4, line 1682
+                if (settings.logEnable) { logDebug "${descText } (no change)" } // library marker kkossev.deviceProfileLibV4, line 1683
+            } // library marker kkossev.deviceProfileLibV4, line 1684
+            if (foundItem.processDuplicated == true) { // library marker kkossev.deviceProfileLibV4, line 1685
+                logDebug 'processDuplicated=true -> continue' // library marker kkossev.deviceProfileLibV4, line 1686
+            } // library marker kkossev.deviceProfileLibV4, line 1687
+
+            // patch for inverted motion sensor 2-in-1 // library marker kkossev.deviceProfileLibV4, line 1689
+            if (name == 'motion' && is2in1()) {                 // TODO - remove the patch !! // library marker kkossev.deviceProfileLibV4, line 1690
+                logDebug 'patch for inverted motion sensor 2-in-1' // library marker kkossev.deviceProfileLibV4, line 1691
+            // continue ... // library marker kkossev.deviceProfileLibV4, line 1692
+            } // library marker kkossev.deviceProfileLibV4, line 1693
+
+            else { // library marker kkossev.deviceProfileLibV4, line 1695
+                if (state.states != null && state.states['isRefresh'] == true) { // library marker kkossev.deviceProfileLibV4, line 1696
+                    logTrace 'isRefresh = true - continue and send an event, although there was no change...' // library marker kkossev.deviceProfileLibV4, line 1697
+                } // library marker kkossev.deviceProfileLibV4, line 1698
+                else { // library marker kkossev.deviceProfileLibV4, line 1699
+                    //log.trace "should not be here !!!!!!!!!!" // library marker kkossev.deviceProfileLibV4, line 1700
+                    return true       // we are done (if there was potentially a preference, it should be already set to the same value) // library marker kkossev.deviceProfileLibV4, line 1701
+                } // library marker kkossev.deviceProfileLibV4, line 1702
+            } // library marker kkossev.deviceProfileLibV4, line 1703
+        } // library marker kkossev.deviceProfileLibV4, line 1704
+
+        // clusterAttribute value (value) is not equal to the attribute last value or was changed- we must send an update event! // library marker kkossev.deviceProfileLibV4, line 1706
+        int divider = safeToInt(foundItem.scale ?: 1) ?: 1 // library marker kkossev.deviceProfileLibV4, line 1707
+        float valueCorrected = value / divider // library marker kkossev.deviceProfileLibV4, line 1708
+        if (!doNotTrace) { logTrace "value=${value} foundItem.scale=${foundItem.scale}  divider=${divider} valueCorrected=${valueCorrected}" } // library marker kkossev.deviceProfileLibV4, line 1709
+        // process the events in the device specific driver.. // library marker kkossev.deviceProfileLibV4, line 1710
+        if (this.respondsTo('customProcessDeviceProfileEvent')) { // library marker kkossev.deviceProfileLibV4, line 1711
+            customProcessDeviceProfileEvent(descMap, name, valueScaled, unitText, descText)             // used in Zigbee_TRV // library marker kkossev.deviceProfileLibV4, line 1712
+        } // library marker kkossev.deviceProfileLibV4, line 1713
+        else { // library marker kkossev.deviceProfileLibV4, line 1714
+            // no custom handler - send the event as usual // library marker kkossev.deviceProfileLibV4, line 1715
+            sendEvent(name : name, value : valueScaled, unit:unitText, descriptionText: descText, type: 'physical', isStateChange: true)    // attribute value is changed - send an event ! // library marker kkossev.deviceProfileLibV4, line 1716
+            if (!doNotTrace) { // library marker kkossev.deviceProfileLibV4, line 1717
+                logTrace "event ${name} sent w/ valueScaled ${valueScaled}" // library marker kkossev.deviceProfileLibV4, line 1718
+                logInfo "${descText}"   // TODO - send info log only if the value has changed?   // TODO - check whether Info log will be sent also for spammy clusterAttribute ? // library marker kkossev.deviceProfileLibV4, line 1719
+            } // library marker kkossev.deviceProfileLibV4, line 1720
+        } // library marker kkossev.deviceProfileLibV4, line 1721
+    } // library marker kkossev.deviceProfileLibV4, line 1722
+    return true     // all processing was done here! // library marker kkossev.deviceProfileLibV4, line 1723
+} // library marker kkossev.deviceProfileLibV4, line 1724
+
+// not used ? (except for debugging)? TODO // library marker kkossev.deviceProfileLibV4, line 1726
+public boolean validateAndFixPreferences(String debugStr) { return validateAndFixPreferences(debugStr.toBoolean() as boolean) } // library marker kkossev.deviceProfileLibV4, line 1727
+public boolean validateAndFixPreferences(boolean debug=false) { // library marker kkossev.deviceProfileLibV4, line 1728
+    //debug = true // library marker kkossev.deviceProfileLibV4, line 1729
+    if (debug) { logTrace "validateAndFixPreferences: preferences=${DEVICE?.preferences}" } // library marker kkossev.deviceProfileLibV4, line 1730
+    if (DEVICE?.preferences == null || DEVICE?.preferences == [:]) { logDebug "validateAndFixPreferences: no preferences defined for device profile ${getDeviceProfile()}" ; return false } // library marker kkossev.deviceProfileLibV4, line 1731
+    int validationFailures = 0, validationFixes = 0, total = 0 // library marker kkossev.deviceProfileLibV4, line 1732
+    /* groovylint-disable-next-line NoDef, VariableTypeRequired */ // library marker kkossev.deviceProfileLibV4, line 1733
+    def oldSettingValue, newValue // library marker kkossev.deviceProfileLibV4, line 1734
+    String settingType = '' // library marker kkossev.deviceProfileLibV4, line 1735
+    DEVICE?.preferences.each { // library marker kkossev.deviceProfileLibV4, line 1736
+        Map foundMap = getPreferencesMapByName(it.key) // library marker kkossev.deviceProfileLibV4, line 1737
+        if (foundMap == null || foundMap == [:]) { logDebug "validateAndFixPreferences: map not found for preference ${it.key}" ; return false } // library marker kkossev.deviceProfileLibV4, line 1738
+        settingType = device.getSettingType(it.key) ; oldSettingValue = device.getSetting(it.key) // library marker kkossev.deviceProfileLibV4, line 1739
+        if (settingType == null) { logDebug "validateAndFixPreferences: settingType not found for preference ${it.key}" ; return false } // library marker kkossev.deviceProfileLibV4, line 1740
+        if (debug) { logTrace "validateAndFixPreferences: preference ${it.key} (dp=${it.value}) oldSettingValue = ${oldSettingValue} mapType = ${foundMap.type} settingType=${settingType}" } // library marker kkossev.deviceProfileLibV4, line 1741
+        if (foundMap.type != settingType) { // library marker kkossev.deviceProfileLibV4, line 1742
+            logDebug "validateAndFixPreferences: preference ${it.key} (dp=${it.value}) new mapType = ${foundMap.type} <b>differs</b> from the old settingType=${settingType} (oldSettingValue = ${oldSettingValue}) " // library marker kkossev.deviceProfileLibV4, line 1743
+            validationFailures ++ // library marker kkossev.deviceProfileLibV4, line 1744
+            // remove the setting and create a new one using the foundMap.type // library marker kkossev.deviceProfileLibV4, line 1745
+            try { // library marker kkossev.deviceProfileLibV4, line 1746
+                device.removeSetting(it.key) ; logDebug "validateAndFixPreferences: removing setting ${it.key}" // library marker kkossev.deviceProfileLibV4, line 1747
+            } catch (e) { // library marker kkossev.deviceProfileLibV4, line 1748
+                logWarn "validateAndFixPreferences: exception ${e} caught while removing setting ${it.key}" ; return false // library marker kkossev.deviceProfileLibV4, line 1749
+            } // library marker kkossev.deviceProfileLibV4, line 1750
+            // first, try to use the old setting value // library marker kkossev.deviceProfileLibV4, line 1751
+            try { // library marker kkossev.deviceProfileLibV4, line 1752
+                // correct the oldSettingValue type // library marker kkossev.deviceProfileLibV4, line 1753
+                if (foundMap.type == 'decimal')     { newValue = oldSettingValue.toDouble() } // library marker kkossev.deviceProfileLibV4, line 1754
+                else if (foundMap.type == 'number') { newValue = oldSettingValue.toInteger() } // library marker kkossev.deviceProfileLibV4, line 1755
+                else if (foundMap.type == 'bool')   { newValue = oldSettingValue == 'true' ? 1 : 0 } // library marker kkossev.deviceProfileLibV4, line 1756
+                else if (foundMap.type == 'enum') { // library marker kkossev.deviceProfileLibV4, line 1757
+                    // check if the old settingValue was 'true' or 'false' and convert it to 1 or 0 // library marker kkossev.deviceProfileLibV4, line 1758
+                    if (oldSettingValue == 'true' || oldSettingValue == 'false' || oldSettingValue == true || oldSettingValue == false) { // library marker kkossev.deviceProfileLibV4, line 1759
+                        newValue = (oldSettingValue == 'true' || oldSettingValue == true) ? '1' : '0' // library marker kkossev.deviceProfileLibV4, line 1760
+                    } // library marker kkossev.deviceProfileLibV4, line 1761
+                    // check if there are any period chars in the foundMap.map string keys as String and format the settingValue as string with 2 decimals // library marker kkossev.deviceProfileLibV4, line 1762
+                    else if (foundMap.map.keySet().toString().any { it.contains('.') }) { // library marker kkossev.deviceProfileLibV4, line 1763
+                        newValue = String.format('%.2f', oldSettingValue) // library marker kkossev.deviceProfileLibV4, line 1764
+                    } else { // library marker kkossev.deviceProfileLibV4, line 1765
+                        // format the settingValue as a string of the integer value // library marker kkossev.deviceProfileLibV4, line 1766
+                        newValue = String.format('%d', oldSettingValue) // library marker kkossev.deviceProfileLibV4, line 1767
+                    } // library marker kkossev.deviceProfileLibV4, line 1768
+                } // library marker kkossev.deviceProfileLibV4, line 1769
+                device.updateSetting(it.key, [value:newValue, type:foundMap.type]) // library marker kkossev.deviceProfileLibV4, line 1770
+                logDebug "validateAndFixPreferences: removed and updated setting ${it.key} from old type ${settingType} to new type ${foundMap.type} with the old value ${oldSettingValue} to new value ${newValue}" // library marker kkossev.deviceProfileLibV4, line 1771
+                validationFixes ++ // library marker kkossev.deviceProfileLibV4, line 1772
+            } // library marker kkossev.deviceProfileLibV4, line 1773
+            catch (e) { // library marker kkossev.deviceProfileLibV4, line 1774
+                logWarn "validateAndFixPreferences: exception '${e}' caught while creating setting ${it.key} with type ${foundMap.type} to new type ${foundMap.type} with the old value ${oldSettingValue} to new value ${newValue}" // library marker kkossev.deviceProfileLibV4, line 1775
+                // change the settingValue to the foundMap default value // library marker kkossev.deviceProfileLibV4, line 1776
+                try { // library marker kkossev.deviceProfileLibV4, line 1777
+                    settingValue = foundMap.defVal // library marker kkossev.deviceProfileLibV4, line 1778
+                    device.updateSetting(it.key, [value:settingValue, type:foundMap.type]) // library marker kkossev.deviceProfileLibV4, line 1779
+                    logDebug "validateAndFixPreferences: updated setting ${it.key} from old type ${settingType} to new type ${foundMap.type} with <b>default</b> value ${newValue} " // library marker kkossev.deviceProfileLibV4, line 1780
+                    validationFixes ++ // library marker kkossev.deviceProfileLibV4, line 1781
+                } catch (e2) { // library marker kkossev.deviceProfileLibV4, line 1782
+                    logWarn "<b>validateAndFixPreferences: exception '${e2}' caught while setting default value ... Giving up!</b>" ; return false // library marker kkossev.deviceProfileLibV4, line 1783
+                } // library marker kkossev.deviceProfileLibV4, line 1784
+            } // library marker kkossev.deviceProfileLibV4, line 1785
+        } // library marker kkossev.deviceProfileLibV4, line 1786
+        total ++ // library marker kkossev.deviceProfileLibV4, line 1787
+    } // library marker kkossev.deviceProfileLibV4, line 1788
+    logDebug "validateAndFixPreferences: total = ${total} validationFailures = ${validationFailures} validationFixes = ${validationFixes}" // library marker kkossev.deviceProfileLibV4, line 1789
+    return true // library marker kkossev.deviceProfileLibV4, line 1790
+} // library marker kkossev.deviceProfileLibV4, line 1791
+
+public String fingerprintIt(Map profileMap, Map fingerprint) { // library marker kkossev.deviceProfileLibV4, line 1793
+    if (profileMap == null) { return 'profileMap is null' } // library marker kkossev.deviceProfileLibV4, line 1794
+    if (fingerprint == null) { return 'fingerprint is null' } // library marker kkossev.deviceProfileLibV4, line 1795
+    Map defaultFingerprint = profileMap.defaultFingerprint ?: [:] // library marker kkossev.deviceProfileLibV4, line 1796
+    // if there is no defaultFingerprint, use the fingerprint as is // library marker kkossev.deviceProfileLibV4, line 1797
+    if (defaultFingerprint == [:]) { // library marker kkossev.deviceProfileLibV4, line 1798
+        return fingerprint.toString() // library marker kkossev.deviceProfileLibV4, line 1799
+    } // library marker kkossev.deviceProfileLibV4, line 1800
+    // for the missing keys, use the default values // library marker kkossev.deviceProfileLibV4, line 1801
+    String fingerprintStr = '' // library marker kkossev.deviceProfileLibV4, line 1802
+    defaultFingerprint.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1803
+        String keyValue = fingerprint[key] ?: value // library marker kkossev.deviceProfileLibV4, line 1804
+        fingerprintStr += "${key}:'${keyValue}', " // library marker kkossev.deviceProfileLibV4, line 1805
+    } // library marker kkossev.deviceProfileLibV4, line 1806
+    // remove the last comma and space // library marker kkossev.deviceProfileLibV4, line 1807
+    fingerprintStr = fingerprintStr[0..-3] // library marker kkossev.deviceProfileLibV4, line 1808
+    return fingerprintStr // library marker kkossev.deviceProfileLibV4, line 1809
+} // library marker kkossev.deviceProfileLibV4, line 1810
+
+// debug/test method - prints all fingerprints in the g_deviceFingerprintsV4 map // library marker kkossev.deviceProfileLibV4, line 1812
+public void printFingerprintsV4() { // library marker kkossev.deviceProfileLibV4, line 1813
+    int count = 0 // library marker kkossev.deviceProfileLibV4, line 1814
+    String fingerprintsText = "printFingerprintsV4: <br>" // library marker kkossev.deviceProfileLibV4, line 1815
+
+    if (g_deviceFingerprintsV4 != null && !g_deviceFingerprintsV4?.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1817
+        g_deviceFingerprintsV4.each { profileName, profileData -> // library marker kkossev.deviceProfileLibV4, line 1818
+            profileData.fingerprints?.each { fingerprint -> // library marker kkossev.deviceProfileLibV4, line 1819
+                fingerprintsText += "  ${fingerprint}<br>" // library marker kkossev.deviceProfileLibV4, line 1820
+                count++ // library marker kkossev.deviceProfileLibV4, line 1821
+            } // library marker kkossev.deviceProfileLibV4, line 1822
+        } // library marker kkossev.deviceProfileLibV4, line 1823
+    } else { // library marker kkossev.deviceProfileLibV4, line 1824
+        fingerprintsText += "<b>No g_deviceFingerprintsV4 available!</b><br>" // library marker kkossev.deviceProfileLibV4, line 1825
+    } // library marker kkossev.deviceProfileLibV4, line 1826
+    fingerprintsText += "<br><b>Total fingerprints: ${count}</b> size of fingerprintsText=${fingerprintsText.length()}" // library marker kkossev.deviceProfileLibV4, line 1827
+    logInfo fingerprintsText // library marker kkossev.deviceProfileLibV4, line 1828
+} // library marker kkossev.deviceProfileLibV4, line 1829
+
+public void printPreferences() { // library marker kkossev.deviceProfileLibV4, line 1831
+    logDebug "printPreferences: DEVICE?.preferences=${DEVICE?.preferences}" // library marker kkossev.deviceProfileLibV4, line 1832
+    if (DEVICE != null && DEVICE?.preferences != null && DEVICE?.preferences != [:] && DEVICE?.device?.isDepricated != true) { // library marker kkossev.deviceProfileLibV4, line 1833
+        (DEVICE?.preferences).each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1834
+            Map inputMap = inputIt(key, true)   // debug = true // library marker kkossev.deviceProfileLibV4, line 1835
+            if (inputMap != null && inputMap != [:]) { // library marker kkossev.deviceProfileLibV4, line 1836
+                log.info inputMap // library marker kkossev.deviceProfileLibV4, line 1837
+            } // library marker kkossev.deviceProfileLibV4, line 1838
+        } // library marker kkossev.deviceProfileLibV4, line 1839
+    } // library marker kkossev.deviceProfileLibV4, line 1840
+} // library marker kkossev.deviceProfileLibV4, line 1841
+
+void profilesV4info() { // library marker kkossev.deviceProfileLibV4, line 1843
+    int size = g_deviceProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1844
+    int fingerprintSize = g_deviceFingerprintsV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1845
+    int currentProfileSize = g_currentProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1846
+    List keys = g_deviceProfilesV4 ? new ArrayList(g_deviceProfilesV4.keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1847
+    List fingerprintKeys = g_deviceFingerprintsV4 ? new ArrayList(g_deviceFingerprintsV4.keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1848
+    List currentProfileKeys = g_currentProfilesV4 ? new ArrayList(g_currentProfilesV4.keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1849
+
+    // Count computed fingerprints // library marker kkossev.deviceProfileLibV4, line 1851
+    int totalComputedFingerprints = 0 // library marker kkossev.deviceProfileLibV4, line 1852
+    g_deviceFingerprintsV4.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1853
+        totalComputedFingerprints += value.computedFingerprints?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1854
+    } // library marker kkossev.deviceProfileLibV4, line 1855
+
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1857
+    boolean hasCurrentProfile = g_currentProfilesV4.containsKey(dni) // library marker kkossev.deviceProfileLibV4, line 1858
+
+    // Check for custom profiles // library marker kkossev.deviceProfileLibV4, line 1860
+    boolean hasCustomProfiles = (dni && this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) // library marker kkossev.deviceProfileLibV4, line 1861
+    int customProfileCount = hasCustomProfiles ? (g_customProfilesV4[dni]?.size() ?: 0) : 0 // library marker kkossev.deviceProfileLibV4, line 1862
+
+    // Get profile source information from state // library marker kkossev.deviceProfileLibV4, line 1864
+    String lastJSONSource = state.profilesV4?.get('lastJSONSource') ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 1865
+    String customFilename = state.profilesV4?.get('customJSONFilename') // library marker kkossev.deviceProfileLibV4, line 1866
+    String customVersion = state.profilesV4?.get('customVersion') // library marker kkossev.deviceProfileLibV4, line 1867
+    String customTimestamp = state.profilesV4?.get('customTimestamp') // library marker kkossev.deviceProfileLibV4, line 1868
+    String standardVersion = state.profilesV4?.get('version') // library marker kkossev.deviceProfileLibV4, line 1869
+    String standardTimestamp = state.profilesV4?.get('timestamp') // library marker kkossev.deviceProfileLibV4, line 1870
+
+    // Determine current source // library marker kkossev.deviceProfileLibV4, line 1872
+    String currentSource = hasCustomProfiles ? "CUSTOM" : "STANDARD" // library marker kkossev.deviceProfileLibV4, line 1873
+
+    logInfo "profilesV4info: ========== STANDARD PROFILES ==========" // library marker kkossev.deviceProfileLibV4, line 1875
+    logInfo "profilesV4info: g_deviceProfilesV4 size=${size} keys=${keys}" // library marker kkossev.deviceProfileLibV4, line 1876
+    if (standardVersion) { // library marker kkossev.deviceProfileLibV4, line 1877
+        logInfo "profilesV4info: Standard JSON version=${standardVersion}, timestamp=${standardTimestamp}" // library marker kkossev.deviceProfileLibV4, line 1878
+    } // library marker kkossev.deviceProfileLibV4, line 1879
+    logInfo "profilesV4info: g_deviceFingerprintsV4 size=${fingerprintSize}" // library marker kkossev.deviceProfileLibV4, line 1880
+    logInfo "profilesV4info: total computed fingerprint strings=${totalComputedFingerprints}" // library marker kkossev.deviceProfileLibV4, line 1881
+
+    if (hasCustomProfiles) { // library marker kkossev.deviceProfileLibV4, line 1883
+        logInfo "profilesV4info: ========== CUSTOM PROFILES ==========" // library marker kkossev.deviceProfileLibV4, line 1884
+        logInfo "profilesV4info: g_customProfilesV4 for device ${dni}: ${customProfileCount} profiles" // library marker kkossev.deviceProfileLibV4, line 1885
+        List customKeys = g_customProfilesV4[dni] ? new ArrayList(g_customProfilesV4[dni].keySet()) : [] // library marker kkossev.deviceProfileLibV4, line 1886
+        logInfo "profilesV4info: Custom profile keys=${customKeys}" // library marker kkossev.deviceProfileLibV4, line 1887
+        if (customFilename) { // library marker kkossev.deviceProfileLibV4, line 1888
+            logInfo "profilesV4info: Custom filename='${customFilename}'" // library marker kkossev.deviceProfileLibV4, line 1889
+        } // library marker kkossev.deviceProfileLibV4, line 1890
+        if (customVersion) { // library marker kkossev.deviceProfileLibV4, line 1891
+            logInfo "profilesV4info: Custom version=${customVersion}, timestamp=${customTimestamp}" // library marker kkossev.deviceProfileLibV4, line 1892
+        } // library marker kkossev.deviceProfileLibV4, line 1893
+    } // library marker kkossev.deviceProfileLibV4, line 1894
+
+    logInfo "profilesV4info: ========== CURRENT DEVICE STATUS ==========" // library marker kkossev.deviceProfileLibV4, line 1896
+    logInfo "profilesV4info: Device ${dni} is using <b>${currentSource}</b> profiles" // library marker kkossev.deviceProfileLibV4, line 1897
+    logInfo "profilesV4info: Last JSON source: ${lastJSONSource}" // library marker kkossev.deviceProfileLibV4, line 1898
+    logInfo "profilesV4info: Current device profile name: ${state.deviceProfile ?: 'UNKNOWN'}" // library marker kkossev.deviceProfileLibV4, line 1899
+    logInfo "profilesV4info: g_currentProfilesV4 size=${currentProfileSize} keys=${currentProfileKeys}" // library marker kkossev.deviceProfileLibV4, line 1900
+
+    if (hasCurrentProfile) { // library marker kkossev.deviceProfileLibV4, line 1902
+        Map currentProfile = g_currentProfilesV4[dni] // library marker kkossev.deviceProfileLibV4, line 1903
+        logInfo "profilesV4info: Current profile for this device (${dni}) has ${currentProfile?.keySet()?.size() ?: 0} sections" // library marker kkossev.deviceProfileLibV4, line 1904
+        if (currentProfile != null && !currentProfile.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 1905
+            logInfo "profilesV4info: Current profile sections: ${currentProfile?.keySet()}" // library marker kkossev.deviceProfileLibV4, line 1906
+            logInfo "profilesV4info: Current profile JSON data: ${JsonOutput.toJson(currentProfile)}" // library marker kkossev.deviceProfileLibV4, line 1907
+        } else { // library marker kkossev.deviceProfileLibV4, line 1908
+            logWarn "profilesV4info: Current profile is NULL or EMPTY" // library marker kkossev.deviceProfileLibV4, line 1909
+        } // library marker kkossev.deviceProfileLibV4, line 1910
+    } // library marker kkossev.deviceProfileLibV4, line 1911
+    else { // library marker kkossev.deviceProfileLibV4, line 1912
+        logWarn "profilesV4info: This device (${dni}) has NO current profile loaded" // library marker kkossev.deviceProfileLibV4, line 1913
+    } // library marker kkossev.deviceProfileLibV4, line 1914
+} // library marker kkossev.deviceProfileLibV4, line 1915
+
+void clearProfilesCache() { // library marker kkossev.deviceProfileLibV4, line 1917
+    g_deviceProfilesV4 = null // library marker kkossev.deviceProfileLibV4, line 1918
+    g_deviceFingerprintsV4 = null // library marker kkossev.deviceProfileLibV4, line 1919
+    g_currentProfilesV4 = null // library marker kkossev.deviceProfileLibV4, line 1920
+    g_profilesLoaded = false // library marker kkossev.deviceProfileLibV4, line 1921
+    g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 1922
+    resetCooldownFlag()    // explicit cache clear always allows an immediate reload // library marker kkossev.deviceProfileLibV4, line 1923
+
+    // Also clear custom profiles for this device if any // library marker kkossev.deviceProfileLibV4, line 1925
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1926
+    if (dni && this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 1927
+        g_customProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 1928
+        logDebug "clearProfilesCache: also cleared custom profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1929
+    } // library marker kkossev.deviceProfileLibV4, line 1930
+} // library marker kkossev.deviceProfileLibV4, line 1931
+
+void clearProfilesCacheInfo() { // library marker kkossev.deviceProfileLibV4, line 1933
+    int before = g_deviceProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1934
+    int beforeFingerprints = g_deviceFingerprintsV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1935
+    int beforeCurrentProfiles = g_currentProfilesV4?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 1936
+
+    // Check for custom profiles before clearing // library marker kkossev.deviceProfileLibV4, line 1938
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 1939
+    boolean hadCustomProfiles = (dni && this.hasProperty('g_customProfilesV4') && g_customProfilesV4?.containsKey(dni)) // library marker kkossev.deviceProfileLibV4, line 1940
+    int customProfileCount = hadCustomProfiles ? (g_customProfilesV4[dni]?.size() ?: 0) : 0 // library marker kkossev.deviceProfileLibV4, line 1941
+
+    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 1943
+
+    if (hadCustomProfiles) { // library marker kkossev.deviceProfileLibV4, line 1945
+        logInfo "clearProfilesCache: cleared ${before} V4 profiles, ${beforeFingerprints} fingerprint entries, ${beforeCurrentProfiles} current profiles, and ${customProfileCount} CUSTOM profiles for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 1946
+    } else { // library marker kkossev.deviceProfileLibV4, line 1947
+        logInfo "clearProfilesCache: cleared ${before} V4 profiles, ${beforeFingerprints} fingerprint entries, and ${beforeCurrentProfiles} current profiles" // library marker kkossev.deviceProfileLibV4, line 1948
+    } // library marker kkossev.deviceProfileLibV4, line 1949
+} // library marker kkossev.deviceProfileLibV4, line 1950
+
+
+/** // library marker kkossev.deviceProfileLibV4, line 1953
+ * Reconstructs a complete fingerprint Map by merging original fingerprint with defaultFingerprint values // library marker kkossev.deviceProfileLibV4, line 1954
+ * This is similar to fingerprintIt() but returns a Map instead of a formatted String // library marker kkossev.deviceProfileLibV4, line 1955
+ */ // library marker kkossev.deviceProfileLibV4, line 1956
+private Map reconstructFingerprint(Map profileMap, Map fingerprint) { // library marker kkossev.deviceProfileLibV4, line 1957
+    if (profileMap == null || fingerprint == null) {  // library marker kkossev.deviceProfileLibV4, line 1958
+        return fingerprint ?: [:]  // library marker kkossev.deviceProfileLibV4, line 1959
+    } // library marker kkossev.deviceProfileLibV4, line 1960
+
+    Map defaultFingerprint = profileMap.defaultFingerprint ?: [:] // library marker kkossev.deviceProfileLibV4, line 1962
+    // if there is no defaultFingerprint, use the fingerprint as is // library marker kkossev.deviceProfileLibV4, line 1963
+    if (defaultFingerprint == [:]) { // library marker kkossev.deviceProfileLibV4, line 1964
+        return fingerprint // library marker kkossev.deviceProfileLibV4, line 1965
+    } // library marker kkossev.deviceProfileLibV4, line 1966
+
+    // Create a new Map with default values, then overlay with actual fingerprint values // library marker kkossev.deviceProfileLibV4, line 1968
+    Map reconstructed = [:] // library marker kkossev.deviceProfileLibV4, line 1969
+    defaultFingerprint.each { key, defaultValue -> // library marker kkossev.deviceProfileLibV4, line 1970
+        reconstructed[key] = fingerprint[key] ?: defaultValue // library marker kkossev.deviceProfileLibV4, line 1971
+    } // library marker kkossev.deviceProfileLibV4, line 1972
+
+    // Add any additional keys that exist in fingerprint but not in defaultFingerprint // library marker kkossev.deviceProfileLibV4, line 1974
+    fingerprint.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 1975
+        if (!reconstructed.containsKey(key)) { // library marker kkossev.deviceProfileLibV4, line 1976
+            reconstructed[key] = value // library marker kkossev.deviceProfileLibV4, line 1977
+        } // library marker kkossev.deviceProfileLibV4, line 1978
+    } // library marker kkossev.deviceProfileLibV4, line 1979
+
+    return reconstructed // library marker kkossev.deviceProfileLibV4, line 1981
+} // library marker kkossev.deviceProfileLibV4, line 1982
+
+@Field static boolean g_OneTimeProfileLoadAttempted = false // library marker kkossev.deviceProfileLibV4, line 1984
+
+boolean loadProfilesFromJSON() { // library marker kkossev.deviceProfileLibV4, line 1986
+    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 1987
+        logDebug "loadProfilesFromJSON: in cooldown period, skipping profile load attempt" // library marker kkossev.deviceProfileLibV4, line 1988
+        return false // library marker kkossev.deviceProfileLibV4, line 1989
+    } // library marker kkossev.deviceProfileLibV4, line 1990
+    // Always load the STANDARD profiles file here: g_deviceProfilesV4 is shared JVM-wide by ALL devices // library marker kkossev.deviceProfileLibV4, line 1991
+    // using this driver, and this lazy load runs in the context of whichever device happens to need // library marker kkossev.deviceProfileLibV4, line 1992
+    // profiles first. Sourcing the filename from that device's per-device state (custom JSON filename) // library marker kkossev.deviceProfileLibV4, line 1993
+    // used to poison the shared cache with one device's custom profiles for every other device. // library marker kkossev.deviceProfileLibV4, line 1994
+    // Custom profiles are delivered per-device only, via the g_customProfilesV4[dni] overlay // library marker kkossev.deviceProfileLibV4, line 1995
+    // (see ensureProfilesLoaded / loadCustomProfilesForDevice). // library marker kkossev.deviceProfileLibV4, line 1996
+    String fileName = DEFAULT_PROFILES_FILENAME // library marker kkossev.deviceProfileLibV4, line 1997
+    state.profilesV4['lastUsedHeFile'] = fileName // library marker kkossev.deviceProfileLibV4, line 1998
+    def data = readFile(fileName) // library marker kkossev.deviceProfileLibV4, line 1999
+    if (data == null) { // library marker kkossev.deviceProfileLibV4, line 2000
+        logWarn "loadProfilesFromJSON: readFile returned null for ${fileName}" // library marker kkossev.deviceProfileLibV4, line 2001
+        String lastError = state.profilesV4['lastReadFileError'] ?: 'unknown error' // library marker kkossev.deviceProfileLibV4, line 2002
+        logWarn "loadProfilesFromJSON: lastReadFileError = ${lastError} for ${fileName} g_OneTimeProfileLoadAttempted=${g_OneTimeProfileLoadAttempted}" // library marker kkossev.deviceProfileLibV4, line 2003
+        // if the file was not found, and we have not yet attempted to download it from GitHub, do it now // library marker kkossev.deviceProfileLibV4, line 2004
+        if ((lastError.contains('Not Found') || lastError.contains('404')) && !g_OneTimeProfileLoadAttempted) { // library marker kkossev.deviceProfileLibV4, line 2005
+            sendInfoEvent "loadProfilesFromJSON: file ${fileName} not found - one-time attempt to download from GitHub..." // library marker kkossev.deviceProfileLibV4, line 2006
+            g_OneTimeProfileLoadAttempted = true // library marker kkossev.deviceProfileLibV4, line 2007
+            clearProfilesCache()   // clear any partially loaded profiles // library marker kkossev.deviceProfileLibV4, line 2008
+            runIn(2, 'oneTimeUpdateFromGitHub', [data: [fileName: fileName]]) // library marker kkossev.deviceProfileLibV4, line 2009
+        } // library marker kkossev.deviceProfileLibV4, line 2010
+        startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2011
+        return false // library marker kkossev.deviceProfileLibV4, line 2012
+    } // library marker kkossev.deviceProfileLibV4, line 2013
+    return loadProfilesFromJSONstring(data) // library marker kkossev.deviceProfileLibV4, line 2014
+} // library marker kkossev.deviceProfileLibV4, line 2015
+
+void oneTimeUpdateFromGitHub(Map data) { // library marker kkossev.deviceProfileLibV4, line 2017
+    String fileName = data?.fileName ?: DEFAULT_PROFILES_FILENAME // library marker kkossev.deviceProfileLibV4, line 2018
+    String gitHubUrl = defaultGitHubURL  // Use default URL // library marker kkossev.deviceProfileLibV4, line 2019
+    logDebug "oneTimeUpdateFromGitHub: attempting to download ${fileName} and update product profiles from GitHub url ${gitHubUrl}..." // library marker kkossev.deviceProfileLibV4, line 2020
+    downloadFromGitHubAndSaveToHE(gitHubUrl) // library marker kkossev.deviceProfileLibV4, line 2021
+} // library marker kkossev.deviceProfileLibV4, line 2022
+
+
+// called froloadProfilesFromJSON // library marker kkossev.deviceProfileLibV4, line 2025
+public def readFile(fName) { // library marker kkossev.deviceProfileLibV4, line 2026
+    return readFile(fName, true) // library marker kkossev.deviceProfileLibV4, line 2027
+} // library marker kkossev.deviceProfileLibV4, line 2028
+
+// allowRetryOnSslError: internal - set false on the retry attempt so we only ever retry once // library marker kkossev.deviceProfileLibV4, line 2030
+public def readFile(fName, boolean allowRetryOnSslError) { // library marker kkossev.deviceProfileLibV4, line 2031
+    long contentStartTime = now() // library marker kkossev.deviceProfileLibV4, line 2032
+    // URL-encode the filename to handle spaces and special characters // library marker kkossev.deviceProfileLibV4, line 2033
+    String encodedFileName = URLEncoder.encode(fName, "UTF-8") // library marker kkossev.deviceProfileLibV4, line 2034
+    String uri = "http://${location.hub.localIP}:8080/local/${encodedFileName}" // library marker kkossev.deviceProfileLibV4, line 2035
+
+    def params = [ // library marker kkossev.deviceProfileLibV4, line 2037
+        uri: uri, // library marker kkossev.deviceProfileLibV4, line 2038
+        textParser: true, // library marker kkossev.deviceProfileLibV4, line 2039
+        // Inert on a genuine plain-http connection (no TLS handshake, nothing to validate), but PKIX // library marker kkossev.deviceProfileLibV4, line 2040
+        // 'unable to find valid certification path' failures have been reported on this call even with // library marker kkossev.deviceProfileLibV4, line 2041
+        // hub security disabled - if the request ends up on TLS for any reason, skip cert validation. // library marker kkossev.deviceProfileLibV4, line 2042
+        ignoreSSLIssues: true, // library marker kkossev.deviceProfileLibV4, line 2043
+        // This call runs while holding the device's singleThreaded semaphore (often from the parse path); // library marker kkossev.deviceProfileLibV4, line 2044
+        // without an explicit timeout a hung connection blocks ALL queued methods until the platform's // library marker kkossev.deviceProfileLibV4, line 2045
+        // 120s semaphore limit kills them ('Failed to acquire semaphore ... within 120 seconds'). // library marker kkossev.deviceProfileLibV4, line 2046
+        timeout: 20, // library marker kkossev.deviceProfileLibV4, line 2047
+    ] // library marker kkossev.deviceProfileLibV4, line 2048
+    if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2049
+    state.profilesV4['lastReadFileError'] = '' // library marker kkossev.deviceProfileLibV4, line 2050
+    try { // library marker kkossev.deviceProfileLibV4, line 2051
+        httpGet(params) { resp -> // library marker kkossev.deviceProfileLibV4, line 2052
+            if(resp!= null) { // library marker kkossev.deviceProfileLibV4, line 2053
+                def data = resp.getData(); // library marker kkossev.deviceProfileLibV4, line 2054
+                logDebug "readFile: read ${data.length} chars from ${uri}" // library marker kkossev.deviceProfileLibV4, line 2055
+                long contentEndTime = now() // library marker kkossev.deviceProfileLibV4, line 2056
+                long contentDuration = contentEndTime - contentStartTime // library marker kkossev.deviceProfileLibV4, line 2057
+                logDebug "Performance: Content=${contentDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2058
+                state.profilesV4['lastReadFileError'] = 'OK' // library marker kkossev.deviceProfileLibV4, line 2059
+                return data // library marker kkossev.deviceProfileLibV4, line 2060
+            } // library marker kkossev.deviceProfileLibV4, line 2061
+            else { // library marker kkossev.deviceProfileLibV4, line 2062
+                log.error "${device?.displayName}  Null Response" // library marker kkossev.deviceProfileLibV4, line 2063
+                state.profilesV4['lastReadFileError'] = 'null response' // library marker kkossev.deviceProfileLibV4, line 2064
+            } // library marker kkossev.deviceProfileLibV4, line 2065
+        } // library marker kkossev.deviceProfileLibV4, line 2066
+    } catch (exception) { // library marker kkossev.deviceProfileLibV4, line 2067
+        String msg = exception.message ?: '' // library marker kkossev.deviceProfileLibV4, line 2068
+        // PKIX/certificate-chain errors have been reported on this plain http:// local-storage read // library marker kkossev.deviceProfileLibV4, line 2069
+        // (root cause on the hub side not identified yet - seen even with hub security disabled) - // library marker kkossev.deviceProfileLibV4, line 2070
+        // retry once after a short delay in case the condition is transient. // library marker kkossev.deviceProfileLibV4, line 2071
+        boolean isSslError = msg.contains('PKIX') || msg.contains('SSLHandshake') || msg.contains('certification path') // library marker kkossev.deviceProfileLibV4, line 2072
+        if (isSslError && allowRetryOnSslError) { // library marker kkossev.deviceProfileLibV4, line 2073
+            logWarn "readFile: SSL/certificate exception reading ${fName} (${msg}) - retrying once after a short delay" // library marker kkossev.deviceProfileLibV4, line 2074
+            pauseExecution(1000) // library marker kkossev.deviceProfileLibV4, line 2075
+            return readFile(fName, false) // library marker kkossev.deviceProfileLibV4, line 2076
+        } // library marker kkossev.deviceProfileLibV4, line 2077
+        log.error "${device?.displayName} Connection Exception: ${exception.message} (uri=${uri})" // library marker kkossev.deviceProfileLibV4, line 2078
+        state.profilesV4['lastReadFileError'] = exception.message // library marker kkossev.deviceProfileLibV4, line 2079
+        return null; // library marker kkossev.deviceProfileLibV4, line 2080
+    } // library marker kkossev.deviceProfileLibV4, line 2081
+} // library marker kkossev.deviceProfileLibV4, line 2082
+
+
+
+boolean loadProfilesFromJSONstring(stringifiedJSON) { // library marker kkossev.deviceProfileLibV4, line 2086
+    long startTime = now() // library marker kkossev.deviceProfileLibV4, line 2087
+
+    // idempotent : don't re-parse if already populated // library marker kkossev.deviceProfileLibV4, line 2089
+    if (g_deviceProfilesV4 != null && !g_deviceProfilesV4?.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2090
+        logDebug "loadProfilesFromJSON: already loaded (${g_deviceProfilesV4.size()} profiles)" // library marker kkossev.deviceProfileLibV4, line 2091
+        return true // library marker kkossev.deviceProfileLibV4, line 2092
+    } // library marker kkossev.deviceProfileLibV4, line 2093
+    try { // library marker kkossev.deviceProfileLibV4, line 2094
+        logDebug "loadProfilesFromJSON: start loading device profiles from JSON..." // library marker kkossev.deviceProfileLibV4, line 2095
+        if (!stringifiedJSON) { // library marker kkossev.deviceProfileLibV4, line 2096
+            logWarn "loadProfilesFromJSON: stringifiedJSON is empty/null" // library marker kkossev.deviceProfileLibV4, line 2097
+            return false // library marker kkossev.deviceProfileLibV4, line 2098
+        } // library marker kkossev.deviceProfileLibV4, line 2099
+
+        def jsonSlurper = new JsonSlurper(); // library marker kkossev.deviceProfileLibV4, line 2101
+        def parsed = jsonSlurper.parseText("${stringifiedJSON}"); // library marker kkossev.deviceProfileLibV4, line 2102
+
+        def dp = parsed?.deviceProfiles // library marker kkossev.deviceProfileLibV4, line 2104
+        if (!(dp instanceof Map) || dp.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2105
+            logWarn "loadProfilesFromJSON: parsed deviceProfiles missing or empty" // library marker kkossev.deviceProfileLibV4, line 2106
+            startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2107
+            return false // library marker kkossev.deviceProfileLibV4, line 2108
+        } // library marker kkossev.deviceProfileLibV4, line 2109
+        resetCooldownFlag() // library marker kkossev.deviceProfileLibV4, line 2110
+
+        // Extract version and timestamp metadata // library marker kkossev.deviceProfileLibV4, line 2112
+        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2113
+        state.profilesV4['version'] = parsed?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2114
+        state.profilesV4['timestamp'] = parsed?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2115
+        logDebug "loadProfilesFromJSON: JSON version=${state.profilesV4['version']}, timestamp=${state.profilesV4['timestamp']}" // library marker kkossev.deviceProfileLibV4, line 2116
+
+        // !!!!!!!!!!!!!!!!!!!!!!! // library marker kkossev.deviceProfileLibV4, line 2118
+        // Populate g_deviceProfilesV4 // library marker kkossev.deviceProfileLibV4, line 2119
+        if (g_deviceProfilesV4 == null) { g_deviceProfilesV4 = [:] }   // initialize if null // library marker kkossev.deviceProfileLibV4, line 2120
+        else { g_deviceProfilesV4.clear() }                             // clear existing entries if any // library marker kkossev.deviceProfileLibV4, line 2121
+        g_deviceProfilesV4.putAll(dp as Map) // library marker kkossev.deviceProfileLibV4, line 2122
+        logDebug "loadProfilesFromJSON: g_deviceProfilesV4 populated with ${g_deviceProfilesV4.size()} profiles" // library marker kkossev.deviceProfileLibV4, line 2123
+
+        // Populate g_deviceFingerprintsV4 using bulk assignment for better performance // library marker kkossev.deviceProfileLibV4, line 2125
+        // Use fingerprintIt() logic to reconstruct complete fingerprint data // library marker kkossev.deviceProfileLibV4, line 2126
+        Map localFingerprints = [:] // library marker kkossev.deviceProfileLibV4, line 2127
+
+        g_deviceProfilesV4.each { profileKey, profileMap -> // library marker kkossev.deviceProfileLibV4, line 2129
+            // Reconstruct complete fingerprint Maps and pre-compute strings // library marker kkossev.deviceProfileLibV4, line 2130
+            List<Map> reconstructedFingerprints = [] // library marker kkossev.deviceProfileLibV4, line 2131
+            List<String> computedFingerprintStrings = [] // library marker kkossev.deviceProfileLibV4, line 2132
+
+            if (profileMap.fingerprints != null) { // library marker kkossev.deviceProfileLibV4, line 2134
+                profileMap.fingerprints.each { fingerprint -> // library marker kkossev.deviceProfileLibV4, line 2135
+                    // Reconstruct complete fingerprint using fingerprintIt logic // library marker kkossev.deviceProfileLibV4, line 2136
+                    Map reconstructedFingerprint = reconstructFingerprint(profileMap, fingerprint) // library marker kkossev.deviceProfileLibV4, line 2137
+                    reconstructedFingerprints.add(reconstructedFingerprint) // library marker kkossev.deviceProfileLibV4, line 2138
+
+                    // Also create formatted string for debugging // library marker kkossev.deviceProfileLibV4, line 2140
+                    String fpString = fingerprintIt(profileMap, fingerprint) // library marker kkossev.deviceProfileLibV4, line 2141
+                    if (fpString && fpString != 'profileMap is null' && fpString != 'fingerprint is null') { // library marker kkossev.deviceProfileLibV4, line 2142
+                        computedFingerprintStrings.add(fpString) // library marker kkossev.deviceProfileLibV4, line 2143
+                    } // library marker kkossev.deviceProfileLibV4, line 2144
+                } // library marker kkossev.deviceProfileLibV4, line 2145
+            } // library marker kkossev.deviceProfileLibV4, line 2146
+
+            localFingerprints[profileKey] = [ // library marker kkossev.deviceProfileLibV4, line 2148
+                description: profileMap.description ?: '', // library marker kkossev.deviceProfileLibV4, line 2149
+                fingerprints: reconstructedFingerprints, // Use reconstructed complete fingerprints // library marker kkossev.deviceProfileLibV4, line 2150
+                computedFingerprints: computedFingerprintStrings // library marker kkossev.deviceProfileLibV4, line 2151
+            ] // library marker kkossev.deviceProfileLibV4, line 2152
+        } // library marker kkossev.deviceProfileLibV4, line 2153
+        if (g_deviceFingerprintsV4 == null) { g_deviceFingerprintsV4 = [:] }   // initialize if null // library marker kkossev.deviceProfileLibV4, line 2154
+        else { g_deviceFingerprintsV4.clear() }                             // clear existing entries if any // library marker kkossev.deviceProfileLibV4, line 2155
+        g_deviceFingerprintsV4.putAll(localFingerprints) // library marker kkossev.deviceProfileLibV4, line 2156
+        logDebug "loadProfilesFromJSON: g_deviceFingerprintsV4 populated with ${g_deviceFingerprintsV4.size()} entries" // library marker kkossev.deviceProfileLibV4, line 2157
+
+        // Count total computed fingerprint strings // library marker kkossev.deviceProfileLibV4, line 2159
+        int totalComputedFingerprints = 0 // library marker kkossev.deviceProfileLibV4, line 2160
+        localFingerprints.each { key, value -> // library marker kkossev.deviceProfileLibV4, line 2161
+            totalComputedFingerprints += value.computedFingerprints?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 2162
+        } // library marker kkossev.deviceProfileLibV4, line 2163
+
+        // NOTE: g_profilesLoaded flag is managed by ensureProfilesLoaded(), not here // library marker kkossev.deviceProfileLibV4, line 2165
+        // This keeps loadProfilesFromJSON() as a pure function // library marker kkossev.deviceProfileLibV4, line 2166
+        long endTime = now() // library marker kkossev.deviceProfileLibV4, line 2167
+        long executionTime = endTime - startTime // library marker kkossev.deviceProfileLibV4, line 2168
+
+        logDebug "loadProfilesFromJSON: loaded ${g_deviceProfilesV4.size()} profiles: ${g_deviceProfilesV4.keySet()}" // library marker kkossev.deviceProfileLibV4, line 2170
+        logDebug "loadProfilesFromJSON: populated ${g_deviceFingerprintsV4.size()} fingerprint entries" // library marker kkossev.deviceProfileLibV4, line 2171
+        logDebug "loadProfilesFromJSON: pre-computed ${totalComputedFingerprints} fingerprint strings" // library marker kkossev.deviceProfileLibV4, line 2172
+        logDebug "loadProfilesFromJSON: execution time: ${executionTime}ms" // library marker kkossev.deviceProfileLibV4, line 2173
+        return true // library marker kkossev.deviceProfileLibV4, line 2174
+
+    } catch (Exception e) { // library marker kkossev.deviceProfileLibV4, line 2176
+        long endTime = now() // library marker kkossev.deviceProfileLibV4, line 2177
+        long executionTime = endTime - startTime // library marker kkossev.deviceProfileLibV4, line 2178
+        logError "loadProfilesFromJSON exception: error converting JSON: ${e.message} (execution time: ${executionTime}ms)" // library marker kkossev.deviceProfileLibV4, line 2179
+        startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2180
+        return false // library marker kkossev.deviceProfileLibV4, line 2181
+    } // library marker kkossev.deviceProfileLibV4, line 2182
+} // library marker kkossev.deviceProfileLibV4, line 2183
+
+
+void startCooldownTimer() { // library marker kkossev.deviceProfileLibV4, line 2186
+    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 2187
+        return // library marker kkossev.deviceProfileLibV4, line 2188
+    } // library marker kkossev.deviceProfileLibV4, line 2189
+    g_loadProfilesCooldownUntil = now() + LOAD_PROFILES_COOLDOWN_MS // library marker kkossev.deviceProfileLibV4, line 2190
+    runInMillis(LOAD_PROFILES_COOLDOWN_MS, resetCooldownFlag, [overwrite: true]) // library marker kkossev.deviceProfileLibV4, line 2191
+    logWarn "startCooldownTimer: starting cooldown timer for ${LOAD_PROFILES_COOLDOWN_MS} ms to prevent multiple profile loading attempts" // library marker kkossev.deviceProfileLibV4, line 2192
+} // library marker kkossev.deviceProfileLibV4, line 2193
+
+void resetCooldownFlag() { // library marker kkossev.deviceProfileLibV4, line 2195
+    g_loadProfilesCooldownUntil = 0L // library marker kkossev.deviceProfileLibV4, line 2196
+    logDebug "resetCooldownFlag: cooldown period ended, can attempt profile loading again" // library marker kkossev.deviceProfileLibV4, line 2197
+} // library marker kkossev.deviceProfileLibV4, line 2198
+
+boolean isInCooldown() { // library marker kkossev.deviceProfileLibV4, line 2200
+    return now() < g_loadProfilesCooldownUntil // library marker kkossev.deviceProfileLibV4, line 2201
+} // library marker kkossev.deviceProfileLibV4, line 2202
+
+
+
+/** // library marker kkossev.deviceProfileLibV4, line 2206
+ * Ensures that device profiles are loaded with thread-safe lazy loading // library marker kkossev.deviceProfileLibV4, line 2207
+ * This is the main function that should be called before accessing g_deviceProfilesV4 // library marker kkossev.deviceProfileLibV4, line 2208
+ * @return true if profiles are loaded successfully, false otherwise // library marker kkossev.deviceProfileLibV4, line 2209
+ */ // library marker kkossev.deviceProfileLibV4, line 2210
+private boolean ensureProfilesLoaded() { // library marker kkossev.deviceProfileLibV4, line 2211
+    // Fast path: already loaded // library marker kkossev.deviceProfileLibV4, line 2212
+//    if (!g_deviceProfilesV4.isEmpty() && g_profilesLoaded) { // library marker kkossev.deviceProfileLibV4, line 2213
+    if (g_profilesLoaded && !g_currentProfilesV4?.isEmpty()) {       // !!!!!!!!!!!!!!!!!!!!!!!! TODO - check !!!!!!!!!!!!!!!!!!!!!!!!!! // library marker kkossev.deviceProfileLibV4, line 2214
+        return true // library marker kkossev.deviceProfileLibV4, line 2215
+    } // library marker kkossev.deviceProfileLibV4, line 2216
+    if (state.profilesV4 == null) { state.profilesV4 = [:] }   // initialize state variable if not present // library marker kkossev.deviceProfileLibV4, line 2217
+    if (isInCooldown()) { // library marker kkossev.deviceProfileLibV4, line 2218
+        state.profilesV4['cooldownSkipsCtr'] = (state.profilesV4['cooldownSkipsCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2219
+        logDebug "ensureProfilesLoaded: in cooldown period, skipping profile load attempt" // library marker kkossev.deviceProfileLibV4, line 2220
+        return false // library marker kkossev.deviceProfileLibV4, line 2221
+    } // library marker kkossev.deviceProfileLibV4, line 2222
+    // Check if another thread is already loading // library marker kkossev.deviceProfileLibV4, line 2223
+    if (g_profilesLoading) { // library marker kkossev.deviceProfileLibV4, line 2224
+        // Wait briefly for other thread to finish // library marker kkossev.deviceProfileLibV4, line 2225
+        for (int i = 0; i < 10; i++) { // library marker kkossev.deviceProfileLibV4, line 2226
+            state.profilesV4['waitForOtherThreadCtr'] = (state.profilesV4['waitForOtherThreadCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2227
+            logInfo "ensureProfilesLoaded: waiting <b>100ms</b> for other thread to finish loading... try ${i+1}/10" // library marker kkossev.deviceProfileLibV4, line 2228
+            pauseExecution(100) // library marker kkossev.deviceProfileLibV4, line 2229
+            if (g_profilesLoaded && !g_deviceProfilesV4?.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2230
+                sendInfoEvent "ensureProfilesLoaded: other thread finished loading" // library marker kkossev.deviceProfileLibV4, line 2231
+                return true // library marker kkossev.deviceProfileLibV4, line 2232
+            } // library marker kkossev.deviceProfileLibV4, line 2233
+        } // library marker kkossev.deviceProfileLibV4, line 2234
+        // If still loading after wait, return false - don't interfere with other thread // library marker kkossev.deviceProfileLibV4, line 2235
+        sendInfoEvent "ensureProfilesLoaded: timeout waiting for other thread, giving up!" // library marker kkossev.deviceProfileLibV4, line 2236
+        state.profilesV4['waitForOtherThreadTimeouts'] = (state.profilesV4['waitForOtherThreadTimeouts'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2237
+        return false // library marker kkossev.deviceProfileLibV4, line 2238
+    } // library marker kkossev.deviceProfileLibV4, line 2239
+
+    // Acquire loading lock // library marker kkossev.deviceProfileLibV4, line 2241
+    g_profilesLoading = true // library marker kkossev.deviceProfileLibV4, line 2242
+    try { // library marker kkossev.deviceProfileLibV4, line 2243
+        // Double-check after acquiring lock // library marker kkossev.deviceProfileLibV4, line 2244
+        Boolean isEmpty = (g_deviceProfilesV4 == null) ? true : g_deviceProfilesV4?.isEmpty() // library marker kkossev.deviceProfileLibV4, line 2245
+        if (isEmpty || !g_profilesLoaded) { // library marker kkossev.deviceProfileLibV4, line 2246
+            state.profilesV4['loadProfilesCtr'] = (state.profilesV4['loadProfilesCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2247
+            logDebug "ensureProfilesLoaded: loading device profiles...(isEmpty=${isEmpty}, g_profilesLoaded=${g_profilesLoaded})" // library marker kkossev.deviceProfileLibV4, line 2248
+            boolean result = loadProfilesFromJSON() // library marker kkossev.deviceProfileLibV4, line 2249
+            if (result) { // library marker kkossev.deviceProfileLibV4, line 2250
+                g_profilesLoaded = true // library marker kkossev.deviceProfileLibV4, line 2251
+                String version = state.profilesV4?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2252
+                String timestamp = state.profilesV4?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2253
+                sendInfoEvent "Successfully loaded ${g_deviceProfilesV4.size()} deviceProfilesV4 profiles (version: ${version}, timestamp: ${timestamp})  ⚠️ Refresh this page to see updated profiles in the dropdown!" // library marker kkossev.deviceProfileLibV4, line 2254
+            } else { // library marker kkossev.deviceProfileLibV4, line 2255
+                sendInfoEvent "ensureProfilesLoaded: failed to load device profiles (loadProfilesFromJSON() failed)" // library marker kkossev.deviceProfileLibV4, line 2256
+                startCooldownTimer() // library marker kkossev.deviceProfileLibV4, line 2257
+            } // library marker kkossev.deviceProfileLibV4, line 2258
+            g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 2259
+
+            // State-based persistence: Check if we should auto-load custom profiles // library marker kkossev.deviceProfileLibV4, line 2261
+            String lastSource = state.profilesV4?.get('lastJSONSource') // library marker kkossev.deviceProfileLibV4, line 2262
+            String customFilename = state.profilesV4?.get('customJSONFilename') // library marker kkossev.deviceProfileLibV4, line 2263
+            String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2264
+
+            if (result && lastSource == 'custom' && customFilename != null && dni) { // library marker kkossev.deviceProfileLibV4, line 2266
+                logDebug "ensureProfilesLoaded: lastJSONSource is 'custom', attempting to load ${customFilename} for device ${dni}" // library marker kkossev.deviceProfileLibV4, line 2267
+                boolean customResult = loadCustomProfilesForDevice(dni, customFilename) // library marker kkossev.deviceProfileLibV4, line 2268
+                if (!customResult) { // library marker kkossev.deviceProfileLibV4, line 2269
+                    logWarn "ensureProfilesLoaded: failed to auto-load custom profiles from '${customFilename}', device will use standard profiles" // library marker kkossev.deviceProfileLibV4, line 2270
+                    // Don't fail - standard profiles are still loaded and valid // library marker kkossev.deviceProfileLibV4, line 2271
+                } // library marker kkossev.deviceProfileLibV4, line 2272
+            } else if (result && lastSource == 'standard') { // library marker kkossev.deviceProfileLibV4, line 2273
+                logDebug "ensureProfilesLoaded: lastJSONSource is 'standard', using standard profiles" // library marker kkossev.deviceProfileLibV4, line 2274
+            } // library marker kkossev.deviceProfileLibV4, line 2275
+
+            return result  // Return true if standard profiles loaded, even if custom failed // library marker kkossev.deviceProfileLibV4, line 2277
+        } // library marker kkossev.deviceProfileLibV4, line 2278
+
+        return true // library marker kkossev.deviceProfileLibV4, line 2280
+    } finally { // library marker kkossev.deviceProfileLibV4, line 2281
+        g_profilesLoading = false // library marker kkossev.deviceProfileLibV4, line 2282
+    } // library marker kkossev.deviceProfileLibV4, line 2283
+} // library marker kkossev.deviceProfileLibV4, line 2284
+
+/** // library marker kkossev.deviceProfileLibV4, line 2286
+ * Downloads and loads STANDARD device profiles from GitHub // library marker kkossev.deviceProfileLibV4, line 2287
+ * Saves to local storage and remembers this choice after reboot // library marker kkossev.deviceProfileLibV4, line 2288
+ */ // library marker kkossev.deviceProfileLibV4, line 2289
+void loadStandardProfilesFromGitHub() { // library marker kkossev.deviceProfileLibV4, line 2290
+    logInfo "loadStandardProfilesFromGitHub: downloading and loading STANDARD profiles from GitHub" // library marker kkossev.deviceProfileLibV4, line 2291
+
+    // Download from GitHub and save to local storage // library marker kkossev.deviceProfileLibV4, line 2293
+    downloadFromGitHubAndSaveToHE(defaultGitHubURL) // library marker kkossev.deviceProfileLibV4, line 2294
+
+    // downloadFromGitHubAndSaveToHE() already loads the profiles directly from the downloaded content when // library marker kkossev.deviceProfileLibV4, line 2296
+    // it succeeds - only fall back to re-reading them from local storage if that direct load didn't happen // library marker kkossev.deviceProfileLibV4, line 2297
+    // (e.g. the download itself failed). // library marker kkossev.deviceProfileLibV4, line 2298
+    boolean result = g_profilesLoaded && !g_deviceProfilesV4?.isEmpty() // library marker kkossev.deviceProfileLibV4, line 2299
+    if (!result) { // library marker kkossev.deviceProfileLibV4, line 2300
+        clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2301
+        result = ensureProfilesLoaded() // library marker kkossev.deviceProfileLibV4, line 2302
+    } // library marker kkossev.deviceProfileLibV4, line 2303
+
+    if (result) { // library marker kkossev.deviceProfileLibV4, line 2305
+        // Remember this choice - user explicitly chose standard profiles // library marker kkossev.deviceProfileLibV4, line 2306
+        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2307
+        state.profilesV4['lastJSONSource'] = 'standard' // library marker kkossev.deviceProfileLibV4, line 2308
+        state.profilesV4.remove('customJSONFilename')  // Clear custom filename // library marker kkossev.deviceProfileLibV4, line 2309
+        state.profilesV4.remove('customFilename')       // Remove legacy key from older versions // library marker kkossev.deviceProfileLibV4, line 2310
+
+        // Clear any custom profiles for this device // library marker kkossev.deviceProfileLibV4, line 2312
+        String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2313
+        if (dni && g_customProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 2314
+            g_customProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 2315
+            clearCustomJSONAttribute() // library marker kkossev.deviceProfileLibV4, line 2316
+        } // library marker kkossev.deviceProfileLibV4, line 2317
+
+        // Retry profile detection if this device was previously stuck at UNKNOWN - the newly (re)loaded // library marker kkossev.deviceProfileLibV4, line 2319
+        // profiles may now contain a matching fingerprint that wasn't available on the last attempt // library marker kkossev.deviceProfileLibV4, line 2320
+        if (shouldDetectDeviceProfile()) { setDeviceNameAndProfile() } // library marker kkossev.deviceProfileLibV4, line 2321
+        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 2322
+
+        // Update deviceProfileFile attribute to show currently loaded file // library marker kkossev.deviceProfileLibV4, line 2324
+        sendEvent(name: 'deviceProfileFile', value: DEFAULT_PROFILES_FILENAME, type: 'digital') // library marker kkossev.deviceProfileLibV4, line 2325
+
+        String version = state.profilesV4?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2327
+        String timestamp = state.profilesV4?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2328
+        logInfo "✅ Successfully loaded STANDARD profiles from GitHub (version: ${version}, timestamp: ${timestamp})" // library marker kkossev.deviceProfileLibV4, line 2329
+        sendInfoEvent "Standard profiles loaded from GitHub. Press F5 to refresh the page." // library marker kkossev.deviceProfileLibV4, line 2330
+    } else { // library marker kkossev.deviceProfileLibV4, line 2331
+        sendInfoEvent "❌ Failed to download standard profiles from GitHub" // library marker kkossev.deviceProfileLibV4, line 2332
+    } // library marker kkossev.deviceProfileLibV4, line 2333
+} // library marker kkossev.deviceProfileLibV4, line 2334
+
+// Backward compatibility - redirect old command to new one // library marker kkossev.deviceProfileLibV4, line 2336
+void updateFromGitHub() { // library marker kkossev.deviceProfileLibV4, line 2337
+    logDebug "updateFromGitHub: redirecting to loadStandardProfilesFromGitHub()" // library marker kkossev.deviceProfileLibV4, line 2338
+    loadStandardProfilesFromGitHub() // library marker kkossev.deviceProfileLibV4, line 2339
+} // library marker kkossev.deviceProfileLibV4, line 2340
+
+/** // library marker kkossev.deviceProfileLibV4, line 2342
+ * Reloads STANDARD device profiles from Hubitat local storage // library marker kkossev.deviceProfileLibV4, line 2343
+ * Use after manual edits to the local standard JSON file // library marker kkossev.deviceProfileLibV4, line 2344
+ * Remembers this choice after reboot // library marker kkossev.deviceProfileLibV4, line 2345
+ */ // library marker kkossev.deviceProfileLibV4, line 2346
+void loadStandardProfilesFromLocalStorage() { // library marker kkossev.deviceProfileLibV4, line 2347
+    logInfo "loadStandardProfilesFromLocalStorage: reloading STANDARD device profiles from Hubitat local storage (${DEFAULT_PROFILES_FILENAME})" // library marker kkossev.deviceProfileLibV4, line 2348
+
+    // Clear all cached profiles // library marker kkossev.deviceProfileLibV4, line 2350
+    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2351
+
+    // Load standard profiles from local storage // library marker kkossev.deviceProfileLibV4, line 2353
+    boolean result = ensureProfilesLoaded() // library marker kkossev.deviceProfileLibV4, line 2354
+
+    if (result) { // library marker kkossev.deviceProfileLibV4, line 2356
+        // Remember this choice - user explicitly chose standard profiles // library marker kkossev.deviceProfileLibV4, line 2357
+        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2358
+        state.profilesV4['lastJSONSource'] = 'standard' // library marker kkossev.deviceProfileLibV4, line 2359
+        state.profilesV4.remove('customJSONFilename')  // Clear custom filename // library marker kkossev.deviceProfileLibV4, line 2360
+        state.profilesV4.remove('customFilename')       // Remove legacy key from older versions // library marker kkossev.deviceProfileLibV4, line 2361
+
+        // Clear any custom profiles for this device // library marker kkossev.deviceProfileLibV4, line 2363
+        String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2364
+        if (dni && g_customProfilesV4?.containsKey(dni)) { // library marker kkossev.deviceProfileLibV4, line 2365
+            g_customProfilesV4.remove(dni) // library marker kkossev.deviceProfileLibV4, line 2366
+            clearCustomJSONAttribute() // library marker kkossev.deviceProfileLibV4, line 2367
+        } // library marker kkossev.deviceProfileLibV4, line 2368
+
+        // Retry profile detection if this device was previously stuck at UNKNOWN - the newly (re)loaded // library marker kkossev.deviceProfileLibV4, line 2370
+        // profiles may now contain a matching fingerprint that wasn't available on the last attempt // library marker kkossev.deviceProfileLibV4, line 2371
+        if (shouldDetectDeviceProfile()) { setDeviceNameAndProfile() } // library marker kkossev.deviceProfileLibV4, line 2372
+        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 2373
+
+        // Update deviceProfileFile attribute to show currently loaded file // library marker kkossev.deviceProfileLibV4, line 2375
+        sendEvent(name: 'deviceProfileFile', value: DEFAULT_PROFILES_FILENAME, type: 'digital') // library marker kkossev.deviceProfileLibV4, line 2376
+
+        String version = state.profilesV4?.version ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2378
+        String timestamp = state.profilesV4?.timestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2379
+        logInfo "✅ Successfully loaded STANDARD profiles (version: ${version}, timestamp: ${timestamp})" // library marker kkossev.deviceProfileLibV4, line 2380
+        sendInfoEvent "Standard profiles loaded from ${DEFAULT_PROFILES_FILENAME}. Press F5 to refresh the page." // library marker kkossev.deviceProfileLibV4, line 2381
+    } else { // library marker kkossev.deviceProfileLibV4, line 2382
+        sendInfoEvent "❌ Failed to reload standard device profiles from local storage" // library marker kkossev.deviceProfileLibV4, line 2383
+    } // library marker kkossev.deviceProfileLibV4, line 2384
+} // library marker kkossev.deviceProfileLibV4, line 2385
+
+// Backward compatibility - redirect old command to new one // library marker kkossev.deviceProfileLibV4, line 2387
+void updateFromLocalStorage() { // library marker kkossev.deviceProfileLibV4, line 2388
+    logDebug "updateFromLocalStorage: redirecting to loadStandardProfilesFromLocalStorage()" // library marker kkossev.deviceProfileLibV4, line 2389
+    loadStandardProfilesFromLocalStorage() // library marker kkossev.deviceProfileLibV4, line 2390
+} // library marker kkossev.deviceProfileLibV4, line 2391
+
+// Backward compatibility alias // library marker kkossev.deviceProfileLibV4, line 2393
+void loadStandardProfiles() { // library marker kkossev.deviceProfileLibV4, line 2394
+    logDebug "loadStandardProfiles: redirecting to loadStandardProfilesFromLocalStorage()" // library marker kkossev.deviceProfileLibV4, line 2395
+    loadStandardProfilesFromLocalStorage() // library marker kkossev.deviceProfileLibV4, line 2396
+} // library marker kkossev.deviceProfileLibV4, line 2397
+
+/** // library marker kkossev.deviceProfileLibV4, line 2399
+ * Loads CUSTOM device profiles from a specific JSON file on Hubitat local storage // library marker kkossev.deviceProfileLibV4, line 2400
+ * Remembers this choice after reboot via state persistence // library marker kkossev.deviceProfileLibV4, line 2401
+ * @param filename Custom JSON filename (e.g., "deviceProfilesV4_custom.json") // library marker kkossev.deviceProfileLibV4, line 2402
+ */ // library marker kkossev.deviceProfileLibV4, line 2403
+void loadUserCustomProfilesFromLocalStorage(String filename) { // library marker kkossev.deviceProfileLibV4, line 2404
+    String trimmedFilename = filename?.trim() ?: "" // library marker kkossev.deviceProfileLibV4, line 2405
+
+    // If filename is empty, check the deviceProfileFile attribute // library marker kkossev.deviceProfileLibV4, line 2407
+    if (trimmedFilename.isEmpty()) { // library marker kkossev.deviceProfileLibV4, line 2408
+        String attrValue = device.currentValue('deviceProfileFile') // library marker kkossev.deviceProfileLibV4, line 2409
+        if (attrValue != null && !attrValue.isEmpty() && attrValue != DEFAULT_PROFILES_FILENAME) { // library marker kkossev.deviceProfileLibV4, line 2410
+            logInfo "loadUserCustomProfilesFromLocalStorage: using deviceProfileFile attribute value: ${attrValue}" // library marker kkossev.deviceProfileLibV4, line 2411
+            trimmedFilename = attrValue // library marker kkossev.deviceProfileLibV4, line 2412
+        } else { // library marker kkossev.deviceProfileLibV4, line 2413
+            logWarn "loadUserCustomProfilesFromLocalStorage: filename parameter is required and deviceProfileFile attribute is empty or default" // library marker kkossev.deviceProfileLibV4, line 2414
+            sendInfoEvent "❌ Custom JSON filename is required" // library marker kkossev.deviceProfileLibV4, line 2415
+            return // library marker kkossev.deviceProfileLibV4, line 2416
+        } // library marker kkossev.deviceProfileLibV4, line 2417
+    } // library marker kkossev.deviceProfileLibV4, line 2418
+    logInfo "loadUserCustomProfilesFromLocalStorage: loading CUSTOM device profiles from ${trimmedFilename}" // library marker kkossev.deviceProfileLibV4, line 2419
+
+    // Clear all cached profiles first // library marker kkossev.deviceProfileLibV4, line 2421
+    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2422
+
+    // First ensure standard profiles are loaded (needed for fallback) // library marker kkossev.deviceProfileLibV4, line 2424
+    boolean standardResult = ensureProfilesLoaded() // library marker kkossev.deviceProfileLibV4, line 2425
+
+    if (!standardResult) { // library marker kkossev.deviceProfileLibV4, line 2427
+        sendInfoEvent "❌ Failed to load standard profiles - cannot proceed with custom profiles" // library marker kkossev.deviceProfileLibV4, line 2428
+        return // library marker kkossev.deviceProfileLibV4, line 2429
+    } // library marker kkossev.deviceProfileLibV4, line 2430
+
+    // Load custom profiles for this device // library marker kkossev.deviceProfileLibV4, line 2432
+    String dni = device?.deviceNetworkId // library marker kkossev.deviceProfileLibV4, line 2433
+    if (!dni) { // library marker kkossev.deviceProfileLibV4, line 2434
+        logWarn "loadCustomProfiles: device DNI is null" // library marker kkossev.deviceProfileLibV4, line 2435
+        sendInfoEvent "❌ Device DNI is null - cannot load custom profiles" // library marker kkossev.deviceProfileLibV4, line 2436
+        return // library marker kkossev.deviceProfileLibV4, line 2437
+    } // library marker kkossev.deviceProfileLibV4, line 2438
+
+    boolean customResult = loadCustomProfilesForDevice(dni, trimmedFilename) // library marker kkossev.deviceProfileLibV4, line 2440
+
+    if (customResult) { // library marker kkossev.deviceProfileLibV4, line 2442
+        // Remember this choice - user explicitly chose custom profiles // library marker kkossev.deviceProfileLibV4, line 2443
+        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2444
+        state.profilesV4['lastJSONSource'] = 'custom' // library marker kkossev.deviceProfileLibV4, line 2445
+        state.profilesV4['customJSONFilename'] = trimmedFilename // library marker kkossev.deviceProfileLibV4, line 2446
+
+        // Retry profile detection if this device was previously stuck at UNKNOWN - the newly loaded // library marker kkossev.deviceProfileLibV4, line 2448
+        // custom profile may now contain a matching fingerprint that wasn't available on the last attempt // library marker kkossev.deviceProfileLibV4, line 2449
+        if (shouldDetectDeviceProfile()) { setDeviceNameAndProfile() } // library marker kkossev.deviceProfileLibV4, line 2450
+
+        // Reload current profile with custom data // library marker kkossev.deviceProfileLibV4, line 2452
+        ensureCurrentProfileLoaded() // library marker kkossev.deviceProfileLibV4, line 2453
+
+        // Update deviceProfileFile attribute to show currently loaded custom file // library marker kkossev.deviceProfileLibV4, line 2455
+        sendEvent(name: 'deviceProfileFile', value: trimmedFilename, type: 'digital') // library marker kkossev.deviceProfileLibV4, line 2456
+
+        String version = state.profilesV4?.customVersion ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2458
+        String timestamp = state.profilesV4?.customTimestamp ?: 'unknown' // library marker kkossev.deviceProfileLibV4, line 2459
+        int count = state.profilesV4?.customProfileCount ?: 0 // library marker kkossev.deviceProfileLibV4, line 2460
+        logInfo "✅ Successfully loaded CUSTOM profiles from ${trimmedFilename} (version: ${version}, timestamp: ${timestamp}, profiles: ${count})" // library marker kkossev.deviceProfileLibV4, line 2461
+        sendInfoEvent "Custom profiles loaded from ${trimmedFilename}. Press F5 to refresh the page." // library marker kkossev.deviceProfileLibV4, line 2462
+    } else { // library marker kkossev.deviceProfileLibV4, line 2463
+        sendInfoEvent "❌ Failed to load custom profiles from ${trimmedFilename}" // library marker kkossev.deviceProfileLibV4, line 2464
+    } // library marker kkossev.deviceProfileLibV4, line 2465
+} // library marker kkossev.deviceProfileLibV4, line 2466
+
+
+
+// updateFromGitHub command - download JSON profiles from GitHub and store to Hubitat local storage // library marker kkossev.deviceProfileLibV4, line 2470
+void downloadFromGitHubAndSaveToHE(String url) { // library marker kkossev.deviceProfileLibV4, line 2471
+    if (state.gitHubV4 == null) { state.gitHubV4 = [:] }    // (BUGS.md B11) the httpGet response closure writes into it - an NPE there is swallowed by the outer catch and the download is silently discarded // library marker kkossev.deviceProfileLibV4, line 2472
+    long startTime = now() // library marker kkossev.deviceProfileLibV4, line 2473
+    String gitHubUrl = url // library marker kkossev.deviceProfileLibV4, line 2474
+    String fileName = DEFAULT_PROFILES_FILENAME // library marker kkossev.deviceProfileLibV4, line 2475
+
+    // If URL is provided, try to extract filename from it // library marker kkossev.deviceProfileLibV4, line 2477
+    if (url?.trim()) { // library marker kkossev.deviceProfileLibV4, line 2478
+        try { // library marker kkossev.deviceProfileLibV4, line 2479
+            String urlPath = gitHubUrl.split('/').last() // library marker kkossev.deviceProfileLibV4, line 2480
+            if (urlPath.toLowerCase().endsWith('.json')) { // library marker kkossev.deviceProfileLibV4, line 2481
+                fileName = urlPath // library marker kkossev.deviceProfileLibV4, line 2482
+            } // library marker kkossev.deviceProfileLibV4, line 2483
+        } catch (Exception e) { } // library marker kkossev.deviceProfileLibV4, line 2484
+    } // library marker kkossev.deviceProfileLibV4, line 2485
+    logInfo "updateFromGitHub: downloading ${fileName} from ${gitHubUrl}" // library marker kkossev.deviceProfileLibV4, line 2486
+    try { // library marker kkossev.deviceProfileLibV4, line 2487
+        // Download JSON content from GitHub // library marker kkossev.deviceProfileLibV4, line 2488
+        long downloadStartTime = now() // library marker kkossev.deviceProfileLibV4, line 2489
+        def params = [ // library marker kkossev.deviceProfileLibV4, line 2490
+            uri: gitHubUrl, // library marker kkossev.deviceProfileLibV4, line 2491
+            //textParser: true  // This is the key! Same as working readFile method // library marker kkossev.deviceProfileLibV4, line 2492
+            // Bounded timeout: this download can run while holding the device's singleThreaded semaphore; // library marker kkossev.deviceProfileLibV4, line 2493
+            // a hub without internet access would otherwise hang here until the platform's 120s semaphore // library marker kkossev.deviceProfileLibV4, line 2494
+            // limit kills every queued method on this device. // library marker kkossev.deviceProfileLibV4, line 2495
+            timeout: 30, // library marker kkossev.deviceProfileLibV4, line 2496
+        ] // library marker kkossev.deviceProfileLibV4, line 2497
+
+        // Hubitat 2.1.8+: ignore SSL cert/hostname validation issues for HTTPS profile downloads. // library marker kkossev.deviceProfileLibV4, line 2499
+        if ((gitHubUrl ?: '').toLowerCase().startsWith('https://')) { // library marker kkossev.deviceProfileLibV4, line 2500
+            params.ignoreSSLIssues = true // library marker kkossev.deviceProfileLibV4, line 2501
+            logDebug "downloadFromGitHubAndSaveToHE: using ignoreSSLIssues=true for HTTPS profile download" // library marker kkossev.deviceProfileLibV4, line 2502
+        } // library marker kkossev.deviceProfileLibV4, line 2503
+
+        logDebug "updateFromGitHub: HTTP params: ${params}" // library marker kkossev.deviceProfileLibV4, line 2505
+
+        httpGet(params) { resp -> // library marker kkossev.deviceProfileLibV4, line 2507
+            logDebug "updateFromGitHub: Response status: ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2508
+            state.gitHubV4['httpGetCallsCtr'] = (state.gitHubV4['httpGetCallsCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2509
+            state.gitHubV4['httpGetLastStatus'] = resp?.status // library marker kkossev.deviceProfileLibV4, line 2510
+
+            if (resp?.status == 200 && resp?.data) { // library marker kkossev.deviceProfileLibV4, line 2512
+                // Fix StringReader issue - get actual text content without explicit class references // library marker kkossev.deviceProfileLibV4, line 2513
+                String jsonContent = "" // library marker kkossev.deviceProfileLibV4, line 2514
+                def responseData = resp.getData() // library marker kkossev.deviceProfileLibV4, line 2515
+
+                if (responseData instanceof String) { // library marker kkossev.deviceProfileLibV4, line 2517
+                    jsonContent = responseData // library marker kkossev.deviceProfileLibV4, line 2518
+                } else if (responseData?.hasProperty('text')) { // library marker kkossev.deviceProfileLibV4, line 2519
+                    // Handle StringReader without explicit class reference // library marker kkossev.deviceProfileLibV4, line 2520
+                    jsonContent = responseData.text // library marker kkossev.deviceProfileLibV4, line 2521
+                } else { // library marker kkossev.deviceProfileLibV4, line 2522
+                    jsonContent = responseData.toString() // library marker kkossev.deviceProfileLibV4, line 2523
+                } // library marker kkossev.deviceProfileLibV4, line 2524
+
+                long downloadEndTime = now() // library marker kkossev.deviceProfileLibV4, line 2526
+                long downloadDuration = downloadEndTime - downloadStartTime // library marker kkossev.deviceProfileLibV4, line 2527
+                //logInfo "updateFromGitHub: downloaded ${jsonContent.length()} characters" // library marker kkossev.deviceProfileLibV4, line 2528
+                //logDebug "updateFromGitHub: first 100 chars: ${jsonContent.take(100)}" // library marker kkossev.deviceProfileLibV4, line 2529
+                //logInfo "updateFromGitHub: Performance - Download: ${downloadDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2530
+                sendInfoEvent "Successfully downloaded ${fileName} from GitHub, ${jsonContent.length()} characters in ${downloadDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2531
+                state.gitHubV4['lastDownloadSize'] = jsonContent.length() // library marker kkossev.deviceProfileLibV4, line 2532
+                state.gitHubV4['lastDownloadTime'] = now() // library marker kkossev.deviceProfileLibV4, line 2533
+                state.gitHubV4['lastDownloadDuration'] = downloadDuration // library marker kkossev.deviceProfileLibV4, line 2534
+
+                // Validate it's actually JSON content // library marker kkossev.deviceProfileLibV4, line 2536
+                if (jsonContent.length() < 100 || !jsonContent.trim().startsWith("{")) { // library marker kkossev.deviceProfileLibV4, line 2537
+                    //logWarn "updateFromGitHub: ❌ Downloaded content doesn't appear to be valid JSON" // library marker kkossev.deviceProfileLibV4, line 2538
+                    logWarn "updateFromGitHub: Content preview: ${jsonContent.take(200)}" // library marker kkossev.deviceProfileLibV4, line 2539
+                    state.gitHubV4['lastDownloadError'] = "Invalid JSON" // library marker kkossev.deviceProfileLibV4, line 2540
+                    sendInfoEvent "updateFromGitHub: ❌ Downloaded content doesn't appear to be valid JSON" // library marker kkossev.deviceProfileLibV4, line 2541
+                    return // library marker kkossev.deviceProfileLibV4, line 2542
+                } // library marker kkossev.deviceProfileLibV4, line 2543
+                state.gitHubV4['lastDownloadError'] = null // library marker kkossev.deviceProfileLibV4, line 2544
+
+                // Parse and extract version/timestamp information for debugging // library marker kkossev.deviceProfileLibV4, line 2546
+                try { // library marker kkossev.deviceProfileLibV4, line 2547
+                    def jsonSlurper = new groovy.json.JsonSlurper() // library marker kkossev.deviceProfileLibV4, line 2548
+                    def parsedJson = jsonSlurper.parseText(jsonContent) // library marker kkossev.deviceProfileLibV4, line 2549
+
+                    def version = parsedJson?.version ?: "unknown" // library marker kkossev.deviceProfileLibV4, line 2551
+                    def timestamp = parsedJson?.timestamp ?: "unknown" // library marker kkossev.deviceProfileLibV4, line 2552
+                    def author = parsedJson?.author ?: "unknown" // library marker kkossev.deviceProfileLibV4, line 2553
+                    def profileCount = parsedJson?.deviceProfiles?.size() ?: 0 // library marker kkossev.deviceProfileLibV4, line 2554
+
+                    logDebug "updateFromGitHub: JSON Metadata - Version: ${version}, Timestamp: ${timestamp}" // library marker kkossev.deviceProfileLibV4, line 2556
+                    logDebug "updateFromGitHub: JSON Metadata - Author: ${author}, Device Profiles: ${profileCount}" // library marker kkossev.deviceProfileLibV4, line 2557
+                    state.gitHubV4['lastDownloadVersion'] = version // library marker kkossev.deviceProfileLibV4, line 2558
+                    state.gitHubV4['lastDownloadTimestamp'] = timestamp // library marker kkossev.deviceProfileLibV4, line 2559
+
+                } catch (Exception jsonException) { // library marker kkossev.deviceProfileLibV4, line 2561
+                    logWarn "updateFromGitHub: Could not parse JSON metadata: ${jsonException.message}" // library marker kkossev.deviceProfileLibV4, line 2562
+                    state.gitHubV4['lastDownloadVersion'] = null // library marker kkossev.deviceProfileLibV4, line 2563
+                    state.gitHubV4['lastDownloadTimestamp'] = null // library marker kkossev.deviceProfileLibV4, line 2564
+                    sendInfoEvent "updateFromGitHub: ❌ Could not parse JSON metadata: ${jsonException.message}" // library marker kkossev.deviceProfileLibV4, line 2565
+                    return // library marker kkossev.deviceProfileLibV4, line 2566
+                } // library marker kkossev.deviceProfileLibV4, line 2567
+
+                // Store the content to Hubitat local storage using uploadHubFile // library marker kkossev.deviceProfileLibV4, line 2569
+                try { // library marker kkossev.deviceProfileLibV4, line 2570
+                    long uploadStartTime = now() // library marker kkossev.deviceProfileLibV4, line 2571
+                    // Use uploadHubFile to save content directly to local storage (correct API method) // library marker kkossev.deviceProfileLibV4, line 2572
+                    def fileBytes = jsonContent.getBytes("UTF-8") // library marker kkossev.deviceProfileLibV4, line 2573
+                    uploadHubFile(fileName, fileBytes)  // void method - no return value // library marker kkossev.deviceProfileLibV4, line 2574
+
+                    long uploadEndTime = now() // library marker kkossev.deviceProfileLibV4, line 2576
+                    long uploadDuration = uploadEndTime - uploadStartTime // library marker kkossev.deviceProfileLibV4, line 2577
+
+                    sendInfoEvent "updateFromGitHub: Successfully uploaded ${fileName} to Hubitat local storage, ${uploadDuration}ms, ${fileBytes.length} bytes" // library marker kkossev.deviceProfileLibV4, line 2579
+                    //logInfo "updateFromGitHub: File size: ${jsonContent.length()} characters" // library marker kkossev.deviceProfileLibV4, line 2580
+                    //logInfo "updateFromGitHub: Performance - Upload: ${uploadDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2581
+                    //sendInfoEvent "Successfully updated ${fileName} (${jsonContent.length()} characters) in Hubitat local storage" // library marker kkossev.deviceProfileLibV4, line 2582
+
+                    // Load the profiles directly from the content already in memory instead of reading the // library marker kkossev.deviceProfileLibV4, line 2584
+                    // file back from local storage over the network right after this HTTPS call - readFile() // library marker kkossev.deviceProfileLibV4, line 2585
+                    // uses a plain http:// httpGet, but chaining it immediately after an ignoreSSLIssues:true // library marker kkossev.deviceProfileLibV4, line 2586
+                    // HTTPS request has been observed to fail with PKIX certificate errors on some hubs. // library marker kkossev.deviceProfileLibV4, line 2587
+                    clearProfilesCache() // library marker kkossev.deviceProfileLibV4, line 2588
+                    if (loadProfilesFromJSONstring(jsonContent)) { // library marker kkossev.deviceProfileLibV4, line 2589
+                        g_profilesLoaded = true // library marker kkossev.deviceProfileLibV4, line 2590
+                        if (state.profilesV4 == null) { state.profilesV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2591
+                        state.profilesV4['lastUsedHeFile'] = fileName // library marker kkossev.deviceProfileLibV4, line 2592
+                    } else { // library marker kkossev.deviceProfileLibV4, line 2593
+                        logWarn "updateFromGitHub: loadProfilesFromJSONstring() failed on the downloaded content" // library marker kkossev.deviceProfileLibV4, line 2594
+                    } // library marker kkossev.deviceProfileLibV4, line 2595
+
+                    long endTime = now() // library marker kkossev.deviceProfileLibV4, line 2597
+                    long totalDuration = endTime - startTime // library marker kkossev.deviceProfileLibV4, line 2598
+                    logInfo "updateFromGitHub: Performance - Total: ${totalDuration}ms" // library marker kkossev.deviceProfileLibV4, line 2599
+                } catch (Exception fileException) { // library marker kkossev.deviceProfileLibV4, line 2600
+                    logWarn "updateFromGitHub: ❌ Error saving file: ${fileException.message}" // library marker kkossev.deviceProfileLibV4, line 2601
+                    logDebug "updateFromGitHub: File save exception: ${fileException}" // library marker kkossev.deviceProfileLibV4, line 2602
+                    sendInfoEvent "Error saving file: ${fileException.message}" // library marker kkossev.deviceProfileLibV4, line 2603
+                    state.gitHubV4['lastDownloadError'] = "File save error" // library marker kkossev.deviceProfileLibV4, line 2604
+                } // library marker kkossev.deviceProfileLibV4, line 2605
+            } else { // library marker kkossev.deviceProfileLibV4, line 2606
+                logWarn "updateFromGitHub: ❌ Failed to download from GitHub. HTTP status: ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2607
+                state.gitHubV4['lastDownloadError'] = "HTTP status ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2608
+                sendInfoEvent "Failed to download from GitHub. HTTP status: ${resp?.status}" // library marker kkossev.deviceProfileLibV4, line 2609
+            } // library marker kkossev.deviceProfileLibV4, line 2610
+        } // library marker kkossev.deviceProfileLibV4, line 2611
+
+    } catch (Exception e) { // library marker kkossev.deviceProfileLibV4, line 2613
+        if (state.gitHubV4 == null) { state.gitHubV4 = [:] } // library marker kkossev.deviceProfileLibV4, line 2614
+        state.gitHubV4['catchedExceptionsCtr'] = (state.gitHubV4['catchedExceptionsCtr'] ?: 0) + 1 // library marker kkossev.deviceProfileLibV4, line 2615
+        state.gitHubV4['lastException'] = e.message // library marker kkossev.deviceProfileLibV4, line 2616
+        state.gitHubV4['lastExceptionTime'] = now() // library marker kkossev.deviceProfileLibV4, line 2617
+        logWarn "updateFromGitHub: ❌ Error: ${e.message}" // library marker kkossev.deviceProfileLibV4, line 2618
+        logDebug "updateFromGitHub: Full exception: ${e}" // library marker kkossev.deviceProfileLibV4, line 2619
+        sendInfoEvent "updateFromGitHub: ❌ Error: ${e.message}" // library marker kkossev.deviceProfileLibV4, line 2620
+    } // library marker kkossev.deviceProfileLibV4, line 2621
+} // library marker kkossev.deviceProfileLibV4, line 2622
 
 // ~~~~~ end include (197) kkossev.deviceProfileLibV4 ~~~~~
 

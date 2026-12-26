@@ -30,7 +30,8 @@
  * ver. 4.2.2  2026-06-27 kkossev  - added HOBEIAN ZG-204ZK 24 GHz Human Presence Detector (TS0601 _TZE200_ka8l86iu)
  * ver. 4.2.3  2026-06-28 kkossev  - added ignoreSSLIssues=true for HTTPS profile JSON downloads;
  * ver. 4.2.4  2026-07-09 kkossev  - mutiple bug fixes
- * ver. 4.2.5  2026-08-30 kkossev  - (dev.branch) added support for SONOFF SNZB-06P24 Presence Sensor
+ * ver. 4.2.5  2026-08-30 kkossev  - аdded support for SONOFF SNZB-06P24 Presence Sensor
+ * ver. 4.2.6  2026-12-26 kkossev  - (dev. branch) added iHseno battery presence sensor (_TZE284_debczeci); fixed manual Device Profile switching
  *
  *                                   TODO: new info page on WiKi
  *                                   TODO: Show both the profile key and the profile name in the Preferences page!
@@ -40,8 +41,8 @@
  *                                   TODO: 
 */
 
-static String version() { "4.2.5" }
-static String timeStamp() {"2026/08/30 07:38 AM"}
+static String version() { "4.2.6" }
+static String timeStamp() {"2026/12/26 11:05 PM"}
 
 @Field static final Boolean _DEBUG = false           // debug commands
 @Field static final Boolean _TRACE_ALL = false      // trace all messages, including the spammy ones
@@ -329,9 +330,12 @@ void customUpdated() {
     // the forcedProfile check entirely - Hubitat's 'settings' binding does not reflect updateSetting()/
     // removeSetting() calls made earlier in the same run, so settings.forcedProfile can look stale here
     // even though it was just correctly synced (or deleted) moments ago in this very execution.
-    boolean justAutoDetected = state.profilesV4?.justAutoDetected == true
-    if (state.profilesV4 != null) { state.profilesV4['justAutoDetected'] = false }
+    // Compared by time: 'state' outlives the execution, so a detection that is not followed by updated() must not
+    // make the user's next manual profile change be ignored.
+    boolean justAutoDetected = (now() - ((state.profilesV4?.autoDetectedAt ?: 0) as Long)) < 5000
+    if (state.profilesV4 != null) { state.profilesV4.remove('autoDetectedAt') }
 
+    boolean profileChanged = false
     if (justAutoDetected) {
         logDebug "customUpdated: profile was just freshly auto-detected in this run (deviceProfile=${state.deviceProfile}) - skipping forcedProfile check (settings may be stale within this execution)"
     }
@@ -340,7 +344,7 @@ void customUpdated() {
         String lastAutoSyncedProfile = state.profilesV4?.lastAutoSyncedProfile
         logDebug "current state.deviceProfile=${state.deviceProfile}, settings.forcedProfile=${settings?.forcedProfile}, getProfileKey()=${forcedProfileKey}, lastAutoSyncedProfile=${lastAutoSyncedProfile}"
         if (forcedProfileKey != state.deviceProfile) {
-            if (forcedProfileKey == lastAutoSyncedProfile) {
+            if (forcedProfileKey == lastAutoSyncedProfile && shouldDetectDeviceProfile()) {    // only while undetected: re-selecting the auto-detected profile after a manual change is deliberate
                 // forcedProfile still holds whatever auto-detection itself last wrote there (e.g. a stale
                 // value left over from a previous device that used to occupy this DNI) - state.deviceProfile
                 // has since been (re)detected to something else, so trust the fresh fingerprint match instead
@@ -351,9 +355,10 @@ void customUpdated() {
                 // this is a deliberate user-chosen override, honor it
                 logInfo "changing the device profile from ${state.deviceProfile} to ${forcedProfileKey}"
                 state.deviceProfile = forcedProfileKey
+                g_currentProfilesV4?.remove(device?.deviceNetworkId)    // drop the cached old profile, otherwise its DPs and preferences stay in use
                 initializeVars(fullInit = false)
-                resetPreferencesToDefaults(debug = true)
-                logInfo 'press F5 to refresh the page'
+                profileChanged = true
+                runIn(2, 'applyNewProfilePreferences', [overwrite: true])
             }
         }
     }
@@ -363,12 +368,26 @@ void customUpdated() {
     }
 
     // Itterates through all settings and calls setPar() for each setting
-    updateAllPreferences()
+    // (not right after a profile change - the settings still hold the values of the previous profile)
+    if (justAutoDetected) { runIn(2, 'updateAllPreferences', [overwrite: true]) }   // Load All Defaults: the settings still hold the old values in this run
+    else if (!profileChanged) { updateAllPreferences() }
 
     if (getDeviceProfile() == 'SONOFF_SNZB-06P_RADAR') {
         setRefreshRequest() 
         runIn(2, customRefresh, [overwrite: true])
     }
+}
+
+// Scheduled by customUpdated() after a manual profile change. Must run after Save Preferences has completed, because
+// the platform writes the values submitted from the page (the previous profile's ones) over any updateSetting() made in updated().
+void applyNewProfilePreferences() {
+    logDebug "applyNewProfilePreferences: deviceProfile=${state.deviceProfile}"
+    DEVICE?.preferences?.each { name, value ->
+        if (!(value.toString() in ['true', 'false'])) { device.removeSetting(name.toString()) }   // some preferences have no default value to overwrite the old one
+    }
+    resetPreferencesToDefaults(true)
+    runIn(1, 'updateAllPreferences', [overwrite: true])     // in a new execution, 'settings' are not refreshed in this one
+    logInfo 'press F5 to refresh the page'
 }
 
 void customResetStats() {
@@ -380,6 +399,7 @@ void customResetStats() {
 void customInitialize() {
     logDebug "customInitialize()"
     g_OneTimeProfileLoadAttempted = false
+    g_currentProfilesV4?.remove(device?.deviceNetworkId)    // Load All Defaults re-detects the profile - drop the cached old one
     /*
     clearProfilesCache()    // deviceProfileLib
     ensureProfilesLoaded()
@@ -399,7 +419,7 @@ void customInitializeVars(final boolean fullInit=false) {
     if (fullInit == true || state.motionStarted == null) { state.motionStarted = unix2formattedDate(now()) }
     if (fullInit == true || state.gitHubV4 == null) { state.gitHubV4 = [:] }
     // NOT unconditionally reset on fullInit like the other state maps above: setDeviceNameAndProfile() (called
-    // earlier in this same fullInit cycle, just above) may have already written lastAutoSyncedProfile/justAutoDetected
+    // earlier in this same fullInit cycle, just above) may have already written lastAutoSyncedProfile/autoDetectedAt
     // into it - wiping it here would erase that and reintroduce the stale-forcedProfile-wins bug on every full reset.
     if (state.profilesV4 == null) { state.profilesV4 = [:] }
     if (fullInit || settings?.healthCheckInterval == null) { device.updateSetting('healthCheckInterval', [value: '60', type: 'enum']) }

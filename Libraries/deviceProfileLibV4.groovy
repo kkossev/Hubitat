@@ -2,7 +2,7 @@
 library(
     base: 'driver', author: 'Krassimir Kossev', category: 'zigbee', description: 'Device Profile Library', name: 'deviceProfileLibV4', namespace: 'kkossev',
     importUrl: 'https://raw.githubusercontent.com/kkossev/Hubitat/refs/heads/development/Libraries/deviceProfileLib.groovy', documentationLink: 'https://github.com/kkossev/Hubitat/wiki/libraries-deviceProfileLib',
-    version: '4.1.2'
+    version: '4.1.3'
 )
 /*
  *  Device Profile Library V4
@@ -26,13 +26,14 @@ library(
  * ver. 4.1.1  2026-06-28 kkossev  - add ignoreSSLIssues=true for HTTPS profile JSON downloads;
  * ver. 4.1.2  2026-07-09 kkossev  - fixed forceDisposeV4Profiles() log message; standardized custom profile filename state key to 'customJSONFilename'; removed stale 'customFilename' key on revert to standard profiles;
  *                                   fixed clearProfilesCache() not resetting cooldown flag, causing loadStandardProfilesFromGitHub() to fail after a prior load error; fixed wrong log prefix in downloadFromGitHubAndSaveToHE();
+ * ver. 4.1.3  2026-12-26 kkossev  - (development branch) fixed the first manual Device Profile change being ignored after auto-detection;
  *
  *                                   TODO - updateStateUnknownDPs() from the earlier versions of 4 in 1 driver
  *
 */
 
-static String deviceProfileLibVersion()   { '4.1.2' }
-static String deviceProfileLibStamp() { '2026/08/05 11:12 PM' }
+static String deviceProfileLibVersion()   { '4.1.3' }
+static String deviceProfileLibStamp() { '2026/12/26 10:56 PM' }
 import groovy.json.*
 import groovy.transform.Field
 import hubitat.zigbee.clusters.iaszone.ZoneStatus
@@ -1149,13 +1150,13 @@ public void setDeviceNameAndProfile(String model=null, String manufacturer=null)
         // Two mechanisms, because Hubitat's 'settings' binding does NOT reflect updateSetting()/removeSetting()
         // calls made earlier in the SAME script execution (confirmed: during loadAllDefaults(), settings.forcedProfile
         // still reads the pre-deletion stale value all the way through, even after deleteAllSettings() ran):
-        //  - justAutoDetected: same-execution signal, read-and-cleared by customUpdated() - robust even when
+        //  - autoDetectedAt: same-execution signal (time of detection), read-and-cleared by customUpdated() - robust even when
         //    'settings' itself is stale within this run (covers the loadAllDefaults() case).
         //  - lastAutoSyncedProfile: cross-execution signal for the normal case (detection happened in an earlier,
         //    separate execution, and this is a later standalone Save Preferences where 'settings' IS fresh).
         if (state.profilesV4 == null) { state.profilesV4 = [:] }
         state.profilesV4['lastAutoSyncedProfile'] = deviceProfile
-        state.profilesV4['justAutoDetected'] = true
+        state.profilesV4['autoDetectedAt'] = now()
         logInfo "device model ${dataValueModel} manufacturer ${dataValueManufacturer} was set to : <b>deviceProfile=${deviceProfile} : deviceName=${deviceName}</b>"
         
         // Clear any stale WARNING attribute since we successfully set the profile

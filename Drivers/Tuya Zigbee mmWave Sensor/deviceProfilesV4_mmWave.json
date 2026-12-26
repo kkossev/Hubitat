@@ -275,7 +275,7 @@
                      "motionFalseDetection": "112", "motionDetectionSensitivity": "15", "motionMinimumDistance": "106", "motionDetectionDistance": "13", 
                      "smallMotionDetectionSensitivity": "16", "smallMotionMinimumDistance": "107", "smallMotionDetectionDistance": "14", 
                      "breatheFalseDetection": "115", "staticDetectionSensitivity": "104", "staticDetectionMinimumDistance": "108", "staticDetectionDistance": "103" },
-      "commands": { "resetSettings": "", "moveSelfTest": "", "smallMoveSelfTest": "", "breatheSelfTest": "", "resetStats": "", "initialize": "", "updateAllPreferences": "", "printFingerprints": "", "printPreferences": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "", "initialize": "", "updateAllPreferences": "", "printFingerprints": "printFingerprintsV4", "printPreferences": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,E002,EF00", "outClusters": "0019,000A", "model": "TS0225", "manufacturer": "_TZE200_hl0ss9oa", "deviceJoinName": "Tuya TS0225_HL0SS9OA Human Presence Detector" },
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,E002,EF00,0400", "outClusters": "0019,000A", "model": "TS0225", "manufacturer": "_TZE200_hl0ss9oa", "deviceJoinName": "Tuya TS0225_HL0SS9OA Human Presence Detector" }
@@ -322,7 +322,7 @@
                      "motionFalseDetection": "103", "motionDetectionSensitivity": "2", "motionMinimumDistance": "3", "motionDetectionDistance": "4",
                      "smallMotionDetectionSensitivity": "105", "smallMotionMinimumDistance": "110", "smallMotionDetectionDistance": "104",
                      "breatheFalseDetection": "113", "staticDetectionSensitivity": "109", "staticDetectionDistance": "108" },
-      "commands": { "resetSettings": "", "resetStats": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,E002,EF00,EE00,E000,0400", "outClusters": "0019,000A", "model": "TS0225", "manufacturer": "_TZE200_2aaelwxk", "deviceJoinName": "Tuya TS0225_2AAELWXK 24Ghz Human Presence Detector" }
       ],
@@ -359,7 +359,7 @@
       "device": { "powerSource": "dc", "ignoreIAS": false },
       "capabilities": { "MotionSensor": true, "IlluminanceMeasurement": true, "HumanMotionState": true },
       "preferences": { "fadingTime": "103", "ledIndicator": "114", "minimumDistance": "116", "maximumDistance": "117", "motionDetectionSensitivity": "101", "motionDetectionDistance": "102", "radarScene": "111", "sensorMode": "112" },
-      "commands": { "resetSettings": "", "resetStats": "", "printFingerprints": "", "printPreferences": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "", "printFingerprints": "printFingerprintsV4", "printPreferences": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0004,0005,0500", "outClusters": "0019,000A", "model": "TS0225", "manufacturer": "_TZ321C_fkzihax8", "deviceJoinName": "WenzhiIoT Smart Motion Sensor" },
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0004,0005,0500", "outClusters": "0019,000A", "model": "TS0225", "manufacturer": "_TZ321C_4slreunp", "deviceJoinName": "LeapMMW MTD095-ZB Human presence sensor" }
@@ -394,7 +394,7 @@
       "device": { "powerSource": "dc", "ignoreIAS": false },
       "capabilities": { "MotionSensor": true, "IlluminanceMeasurement": true, "DistanceMeasurement": true },
       "preferences": { "fadingTime": "120", "blockTime": "121", "ledIndicator": "119", "minimumDistance": "3", "maximumDistance": "4", "radarScene": "128" },
-      "commands": { "resetSettings": "", "resetStats": "", "printFingerprints": "", "printPreferences": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "", "printFingerprints": "printFingerprintsV4", "printPreferences": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0004,0005,EF00,0000", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE204_aai5grix", "deviceJoinName": "Wenzhi MTD285-ZB Human Presence Sensor" },
         { "profileId": "0104", "endpointId": "01", "inClusters": "0004,0005,EF00,0000", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE284_aai5grix", "deviceJoinName": "Wenzhi MTD285-ZB Human Presence Sensor" }
@@ -448,7 +448,7 @@
       "device": { "powerSource": "battery", "ignoreIAS": true, "disableDefaultResponse": false },
       "capabilities": { "MotionSensor": true, "IlluminanceMeasurement": true, "HumanMotionState": true, "Battery": true },
       "preferences": { "radarSensitivity": "123", "staticDetectionSensitivity": "2", "staticDetectionDistance": "4", "fadingTime": "102", "ledIndicator": "107", "motionDetectionMode": "122" },
-      "commands": { "resetSettings": "", "resetStats": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,0001,0400", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE200_2aaelwxk", "deviceJoinName": "Tuya 2AAELWXK 24 GHz + PIR Radar" },
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,0001,0400", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE200_kb5noeto", "deviceJoinName": "Tuya KB5NOETO 24 GHz + PIR Radar" },
@@ -474,7 +474,7 @@
       "device": { "powerSource": "battery", "ignoreIAS": true },
       "capabilities": { "MotionSensor": true, "Battery": true },
       "preferences": { "staticDetectionSensitivity": "2", "staticDetectionDistance": "4", "fadingTime": "102", "ledIndicator": "107", "antiInterference": "122", "motionDetectionSensitivity": "123" },
-      "commands": { "resetSettings": "", "resetStats": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,0001,0400", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE200_ka8l86iu", "deviceJoinName": "HOBEIAN ZG-204ZK 24 GHz Human Presence Detector" },
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0500,0001,0400", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE200_zbfmvj13", "deviceJoinName": "HOBEIAN ZG-204ZK 24 GHz Human Presence Detector" },
@@ -525,7 +525,7 @@
       "device": { "powerSource": "dc", "ignoreIAS": true },
       "capabilities": { "MotionSensor": true, "IlluminanceMeasurement": true, "DistanceMeasurement": true },
       "preferences": { "radarSensitivity": "111", "minimumDistance": "108", "maximumDistance": "107", "fadingTime": "103", "ledIndicator": "104" },
-      "commands": { "resetSettings": "", "resetStats": "", "initialize": "", "printFingerprints": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults", "resetStats": "", "initialize": "", "printFingerprints": "printFingerprintsV4" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0004,0005,EF00,0000", "outClusters": "0019,000A", "model": "TS0601", "manufacturer": "_TZE204_uxllnywp", "deviceJoinName": "Tuya 24GHz UXLLNYWP Radar" }
       ],
@@ -555,7 +555,7 @@
       "capabilities": { "MotionSensor": true, "IlluminanceMeasurement": true, "DistanceMeasurement": true },
       "preferences": { "radarSensitivity": "2", "minimumDistance": "3", "maximumDistance": "4", "detectionDelay": "101", "fadingTime": "102", "entrySensitivity": "105", "entryDistanceIndentation": "106", "breakerMode": "107",
                      "breakerStatus": "108", "statusIndication": "109", "illuminThreshold": "110", "breakerPolarity": "111", "blockTime": "112", "distanceReporting": "116" },
-      "commands": { "resetSettings": "" },
+      "commands": { "resetSettings": "resetPreferencesToDefaults" },
       "defaultFingerprint": { 
         "profileId": "0104", "endpointId": "01", "inClusters": "0004,0005,EF00,0000", "outClusters": "0019,000A",
         "model": "TS0601", "manufacturer": "_TZE204_sbyx0lm6", "deviceJoinName": "Tuya Human Presence Detector MTGxxx-ZB-xx"
@@ -825,7 +825,7 @@
       "device": { "powerSource": "dc", "isIAS": false, "isSleepy": false },
       "capabilities": { "MotionSensor": true },
       "preferences": { "fadingTime": "0x0406:0x0020", "radarSensitivity": "0x0406:0x0022", "detectionDelay": "0x0406:0x0021" },
-      "commands": { "printFingerprints": "", "resetStats": "", "refresh": "", "initialize": "", "updateAllPreferences": "", "resetPreferencesToDefaults": "", "validateAndFixPreferences": "" },
+      "commands": { "printFingerprints": "printFingerprintsV4", "resetStats": "", "refresh": "", "initialize": "", "updateAllPreferences": "", "resetPreferencesToDefaults": "", "validateAndFixPreferences": "" },
       "fingerprints": [
         { "profileId": "0104", "endpointId": "01", "inClusters": "0000,0003,0406,0500,FC57,FC11", "outClusters": "0003,0019", "model": "SNZB-06P", "manufacturer": "SONOFF", "deviceJoinName": "SONOFF SNZB-06P RADAR" }
       ],
@@ -1034,8 +1034,8 @@
       "spammyDPsToNotTrace": [19]
     } 
   },
-  "version": "4.1.7",
-  "timestamp": "2026-12-26 10:14 PM",
+  "version": "4.1.8",
+  "timestamp": "2026-12-26 10:44 PM",
   "description": "Device profiles for Tuya Zigbee mmWave Sensor",
   "author": "kkossev",
   "comments": [
@@ -1048,6 +1048,7 @@
     "v.4.1.4 - added HOBEIAN ZG-204ZK 24 GHz Human Presence Detector (TS0601 _TZE200_ka8l86iu)",
     "v.4.1.5 - split GKFBDVYX into dedicated profile; added TS0601 _TZE200_gkfbdvyx and Z2M-aligned distance ranges/steps",
     "v.4.1.6 - added SONOFF SNZB-06P24 24GHz Presence Sensor",
-    "v.4.1.7 - added iHseno battery presence sensor (TS0601 _TZE284_debczeci _TZE284_1lvln0x6 _TZE204_debczeci) - not tested yet"
+    "v.4.1.7 - added iHseno battery presence sensor (TS0601 _TZE284_debczeci _TZE284_1lvln0x6 _TZE204_debczeci) - not tested yet",
+    "v.4.1.8 - fixed the resetSettings and printFingerprints commands; removed non-existing self-test commands from TS0225_HL0SS9OA_RADAR"
   ]
 }
