@@ -39,11 +39,26 @@ Known open sub-issues from the thread testing:
 GitHub issue: https://github.com/kkossev/Hubitat/issues/45.
 kkossev posted a custom profile in-thread ([#446](https://community.hubitat.com/t/-/137410/446), covers `_TZE204_debczeci`,
 `_TZE284_debczeci`, `_TZE284_1lvln0x6`) and promised to move it into the standard JSON once
-confirmed working ([#451](https://community.hubitat.com/t/-/137410/451)). Testing stalled: motion works, but `radarSensitivity` and
-`fadingTime` show `0` and have no effect ([#452](https://community.hubitat.com/t/-/137410/452)–[#456](https://community.hubitat.com/t/-/137410/456), petteri.joutseno) — note the
-custom JSON declares those enum DPs with `"dt": "0x10"` (BOOL) for 3-value enums, which is a
-plausible cause (should likely be ENUM8 `0x30`). Not in the standard JSON nor in
-`customDeviceProfiles/` (verified absent). Another user ([#458](https://community.hubitat.com/t/-/137410/458) Jann) intends to buy this model.
+confirmed working ([#451](https://community.hubitat.com/t/-/137410/451)). Testing stalled: `radarSensitivity` and `fadingTime` show `0` and
+have no effect ([#452](https://community.hubitat.com/t/-/137410/452)–[#456](https://community.hubitat.com/t/-/137410/456), petteri.joutseno). petteri.joutseno later posted a modified
+profile ([#525](https://community.hubitat.com/t/-/137410/525)); IgorV reports no presence detection with either file, on 2xAAA and 3xAAA
+hardware ([#535](https://community.hubitat.com/t/-/137410/535)). Another user ([#458](https://community.hubitat.com/t/-/137410/458) Jann) intends to buy this model.
+
+- Status: *Implemented unverified* — profile `TS0601_IHSENO_BATTERY_RADAR` added in JSON v4.1.7.
+- Cause (both in-thread profiles are defective):
+  - both set `"dt": "0x10"` on the `tuyaDPs` entries. `sendTuyaParameter()` inserts `dt` into the
+    Tuya payload as text, so the frame is malformed (`{0C32090x10000102}` in the #456 log). `dt`
+    must be omitted there (enum defaults to Tuya type `04`); a ZCL type such as `0x30` is wrong too;
+  - #446 has the motion map reversed (the device sends `0` = present);
+  - #525 maps both preferences to DP 1 (read-only motion) instead of DPs 9 and 10.
+- Code: DPs 1, 4, 9 and 10 follow the Zigbee2MQTT `TS0601_human_presence` converter.
+- Needs: **VERIFY ON DEVICE** — the profile fixes the settings writes, but the stuck `motion` in
+  #535 is not explained by the JSON alone (the #525 motion map was already correct). If no `dp=1`
+  report arrives, look for `unprocessed Tuya cluster command 25` in the debug log: Zigbee2MQTT
+  answers that gateway-status request, `commonLib` does not.
+- Verification: saving sensitivity = high logs `dp=09 fncmd=02 dp_type=04` and `radarSensitivity`
+  becomes 2; an empty room gives `dp=1 fncmd=1` / motion inactive, walking in gives `dp=1 fncmd=0` /
+  motion active.
 
 ### 1.3 `[ ]` Zemismart ZPS-Z1 TS0601 `_TZE284_ft7qqpx3` — unanswered request
 `fingerprint profileId:"0104", endpointId:"01", inClusters:"0004,0005,EF00,0000,ED00",
