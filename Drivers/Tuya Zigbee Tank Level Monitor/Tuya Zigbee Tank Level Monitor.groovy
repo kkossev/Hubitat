@@ -25,7 +25,7 @@
  */
 
 static String version() { "3.5.0" }
-static String timeStamp() {"2026/12/20 3:21 PM"}
+static String timeStamp() {"2026/12/26 11:24 PM"}
 
 @Field static final Boolean _DEBUG = false
 @Field static final Boolean _TRACE_ALL = false              // trace all messages, including the spammy ones
@@ -171,7 +171,7 @@ metadata {
                 [dp:8,   name:'lowerLimit',           type:'number',  rw: 'rw', min:0,   max:100, scale:1,   unit:'%', title:'<b>Lower Limit Setting</b>', description:'Liquid percentage to set low state (below this value)'],
                 [dp:22,  name:'level',                type:'number',  rw: 'ro', scale:1,   unit:'%', description:'Reported liquid level percentage'],
                 [dp:114, name:'liquidDepth',          type:'decimal', rw: 'ro', scale:100, unit:'m', description:'Liquid level depth'],
-                [dp:115, name:'installationHeight',   type:'decimal', rw: 'rw', min:0.1, max:5.0, scale:100, unit:'m', title:'<b>Installation Height</b>', description:'Height from sensor to tank bottom (meters). Review the retained value before saving.'],
+                [dp:115, name:'installationHeight',   type:'decimal', rw: 'rw', min:0.05, max:5.0, scale:100, unit:'m', title:'<b>Installation Height</b>', description:'Height from sensor to tank bottom (meters). Review the retained value before saving.'],
                 [dp:116, name:'liquidDepthMax',       type:'decimal', rw: 'rw', min:0.1, max:5.0, scale:100, unit:'m', title:'<b>Liquid Depth Max</b>', description:'Depth from tank bottom to the full-water level (meters), corresponding to 100%. Review before saving.'],
             ],
             refresh:        ['refreshQueryAllTuyaDP'],
