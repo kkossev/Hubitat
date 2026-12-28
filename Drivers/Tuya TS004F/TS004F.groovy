@@ -65,6 +65,7 @@
  * ver. 2.9.2 2026-03-30 kkossev     - added model TS0215A manufacturer '_TZ3000_0dumfk2', '_TZ3000_ssp0maqm', '_TZ3000_p3fph1go' as a SOS button @callumgw; added TS0041 _TZ3000_8rppvwda @sales8
  * ver. 2.9.3 2026-04-27 kkossev     - added Third Reality 3RSB01085Z (Smart Scene Button S3, 3 buttons) and 3RSB22BZ (Smart Button) support
  * ver. 2.9.4 2026-04-28 kkossev     - Sonoff: added ZDO bind for cluster 0x0001 and ZCL configure-reporting for battery percentage and voltage (min=3600s, max=7200s) to fix false 'offline' status; updated SNZB-01P fingerprint deviceJoinName; added 'lastPushed' timestamp attribute (yyyy-MM-dd HH:mm:ss) @John_Land
+ * ver. 2.9.5 2026-12-28 kkossev     - added 'lastPhysicalButtonPushed' attribute @John_Land
  *
  * 
  *                                   - TODO: debounce timer configuration (1000ms may be too low when repeaters are in use);
@@ -80,8 +81,8 @@
  *                                   - TODO: add 'auto revert to scene mode' option
  */
 
-static String version() { '2.9.4' }
-static String timeStamp() { '2026/04/28 8:00 AM' }
+static String version() { '2.9.5' }
+static String timeStamp() { '2026/12/28 11:24 AM' }
 
 @Field static final Boolean DEBUG = false
 @Field static final Integer healthStatusCountTreshold = 4
