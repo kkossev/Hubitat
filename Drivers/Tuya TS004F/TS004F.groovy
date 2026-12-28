@@ -107,6 +107,7 @@ metadata {
         attribute 'healthStatus', 'enum', ['offline', 'online']
         attribute 'powerSource', 'enum', ['battery', 'dc', 'mains', 'unknown']
         attribute 'lastPushed', 'string'
+        attribute 'lastPhysicalButtonPushed', 'number'
 
         if (DEBUG == true) {
             command 'switchMode', [[name: 'mode*', type: 'ENUM', constraints: ['dimmer', 'scene'], description: 'Select device mode']]
@@ -890,15 +891,18 @@ void switchToDimmerMode() {
     sendZigbeeCommands(zigbee.writeAttribute(0x0006, 0x8004, 0x30, 0x00))
 }
 
-private void updateLastPushed(buttonNumber, final String buttonState) {
+private void updateLastPushed(buttonNumber, final String buttonState, final boolean isDigital=false) {
     String ts = new Date().format('yyyy-MM-dd HH:mm:ss')
     sendEvent(name: 'lastPushed', value: ts, descriptionText: "button $buttonNumber was $buttonState at $ts", isStateChange: true)
+    if (!isDigital) {
+        sendEvent(name: 'lastPhysicalButtonPushed', value: buttonNumber as Integer, descriptionText: "last physical button $buttonState is $buttonNumber", isStateChange: true, type: 'physical')
+    }
 }
 
 void buttonEvent(buttonNumber, final String buttonState, final boolean isDigital=false) {
     Map event = [name: buttonState, value: buttonNumber.toString(), data: [buttonNumber: buttonNumber], descriptionText: "button $buttonNumber was $buttonState", isStateChange: true, type: isDigital == true ? 'digital' : 'physical']
     if (txtEnable) { log.info "${device.displayName} $event.descriptionText" }
-    updateLastPushed(buttonNumber, buttonState)
+    updateLastPushed(buttonNumber, buttonState, isDigital)
     sendEvent(event)
 }
 
