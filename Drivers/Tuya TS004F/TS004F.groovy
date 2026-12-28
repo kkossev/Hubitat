@@ -65,6 +65,7 @@
  * ver. 2.9.2 2026-03-30 kkossev     - added model TS0215A manufacturer '_TZ3000_0dumfk2', '_TZ3000_ssp0maqm', '_TZ3000_p3fph1go' as a SOS button @callumgw; added TS0041 _TZ3000_8rppvwda @sales8
  * ver. 2.9.3 2026-04-27 kkossev     - added Third Reality 3RSB01085Z (Smart Scene Button S3, 3 buttons) and 3RSB22BZ (Smart Button) support
  * ver. 2.9.4 2026-04-28 kkossev     - Sonoff: added ZDO bind for cluster 0x0001 and ZCL configure-reporting for battery percentage and voltage (min=3600s, max=7200s) to fix false 'offline' status; updated SNZB-01P fingerprint deviceJoinName; added 'lastPushed' timestamp attribute (yyyy-MM-dd HH:mm:ss) @John_Land
+ * ver. 2.9.5 2026-12-28 kkossev     - added 'lastPhysicalButtonPushed' attribute @John_Land
  *
  * 
  *                                   - TODO: debounce timer configuration (1000ms may be too low when repeaters are in use);
@@ -80,8 +81,8 @@
  *                                   - TODO: add 'auto revert to scene mode' option
  */
 
-static String version() { '2.9.4' }
-static String timeStamp() { '2026/04/28 8:00 AM' }
+static String version() { '2.9.5' }
+static String timeStamp() { '2026/12/28 11:24 AM' }
 
 @Field static final Boolean DEBUG = false
 @Field static final Integer healthStatusCountTreshold = 4
@@ -107,6 +108,7 @@ metadata {
         attribute 'healthStatus', 'enum', ['offline', 'online']
         attribute 'powerSource', 'enum', ['battery', 'dc', 'mains', 'unknown']
         attribute 'lastPushed', 'string'
+        attribute 'lastPhysicalButtonPushed', 'number'
 
         if (DEBUG == true) {
             command 'switchMode', [[name: 'mode*', type: 'ENUM', constraints: ['dimmer', 'scene'], description: 'Select device mode']]
@@ -890,15 +892,18 @@ void switchToDimmerMode() {
     sendZigbeeCommands(zigbee.writeAttribute(0x0006, 0x8004, 0x30, 0x00))
 }
 
-private void updateLastPushed(buttonNumber, final String buttonState) {
+private void updateLastPushed(buttonNumber, final String buttonState, final boolean isDigital=false) {
     String ts = new Date().format('yyyy-MM-dd HH:mm:ss')
     sendEvent(name: 'lastPushed', value: ts, descriptionText: "button $buttonNumber was $buttonState at $ts", isStateChange: true)
+    if (!isDigital) {
+        sendEvent(name: 'lastPhysicalButtonPushed', value: buttonNumber as Integer, descriptionText: "last physical button $buttonState is $buttonNumber", isStateChange: true, type: 'physical')
+    }
 }
 
 void buttonEvent(buttonNumber, final String buttonState, final boolean isDigital=false) {
     Map event = [name: buttonState, value: buttonNumber.toString(), data: [buttonNumber: buttonNumber], descriptionText: "button $buttonNumber was $buttonState", isStateChange: true, type: isDigital == true ? 'digital' : 'physical']
     if (txtEnable) { log.info "${device.displayName} $event.descriptionText" }
-    updateLastPushed(buttonNumber, buttonState)
+    updateLastPushed(buttonNumber, buttonState, isDigital)
     sendEvent(event)
 }
 
