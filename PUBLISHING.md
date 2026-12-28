@@ -24,6 +24,11 @@ Its `repository.json` must be byte-for-byte identical to
 hosted in this repository to manifests on `development`, and those manifests
 must install executable files from `development`.
 
+HPM remembers the manifest URL that was used at installation time and checks
+only that URL for updates. Packages installed while the catalog still pointed to
+`main` therefore keep reading the manifest on `main`. For every package that has
+a manifest on `main`, that copy must be synchronized at each HPM release.
+
 Driver and app versions must not be developed or published independently on
 `main`.
 
@@ -33,6 +38,8 @@ Driver and app versions must not be developed or published independently on
 development/repository.json --+
                              +--> development manifest --> development code
 main/repository.json --------+
+
+older installations --> main manifest (synchronized copy) --> development code
 ```
 
 External packages in the catalog may continue to use their own canonical
@@ -46,6 +53,7 @@ repositories and branches.
 | Current internal package manifest | `development` |
 | Canonical HPM catalog | `development/repository.json` |
 | Legacy HPM catalog entry point | `main/repository.json` |
+| Legacy package manifest (older installations) | synchronized copy on `main` |
 | Experimental build | feature or fix branch |
 | Reproducible historical version | immutable version tag |
 
@@ -82,8 +90,8 @@ HPM Repair", not "the manifest is broken".
 ## Publishing a driver or app
 
 The steps below describe a full publication *including* an HPM release. When the
-change is only being merged to `development` — the common case — skip step 6 and
-leave the manifest untouched.
+change is only being merged to `development` — the common case — skip steps 6 and
+13 and leave the manifests untouched.
 
 Before merging into `development`:
 
@@ -102,7 +110,12 @@ Before merging into `development`:
 11. Ensure code, generated artifacts, metadata, and documentation describe the
     same release.
 12. Merge the complete change into `development`.
-13. Test a fresh installation or upgrade through the public development URLs.
+13. For an HPM release, copy the package manifest from `development` to the same
+    path on `main`, if the package has a manifest there. Commit only that file,
+    do not merge the whole `development` branch for this, and verify that the two
+    files are byte-for-byte identical. Raw GitHub URLs can serve the old copy for
+    about five minutes.
+14. Test a fresh installation or upgrade through the public development URLs.
 
 If testing reveals a serious problem, publish a focused corrective change to
 `development`. Do not rewrite published branch history.
@@ -163,6 +176,7 @@ An **HPM release** must additionally synchronize:
 
 - Package manifest version
 - Release date and release notes
+- The manifest copy on `main`, where one exists
 
 A publication is incomplete when any of these describes an older or different
 release. A trailing **package manifest version is exempt** — it is governed by
@@ -174,7 +188,9 @@ Emergency fixes follow the normal direction:
 
 ```text
 fix branch -> development -> synchronized main/repository.json if catalog changed
+                          -> synchronized main manifest if it is an HPM release
 ```
 
 Do not patch driver or app code on `main`. Publish the fix to `development`, then
-synchronize the compatibility catalog only if its contents changed.
+synchronize the compatibility catalog only if its contents changed, and the
+package manifest only if the fix is an HPM release.
